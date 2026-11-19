@@ -91,6 +91,25 @@ void Audio_ToneSet(Audio_Tone *t, float hz, float fs, float level);
 /* Next 24-bit sample of the tone. */
 int32_t Audio_ToneNext(Audio_Tone *t);
 
+/* ---- Tone level: amplitude of one frequency in a signal --------------------
+ * Correlates the input with cos / sin at hz, so other frequencies average out. */
+typedef struct
+{
+  float c, s;           /* reference oscillator */
+  float rot_c, rot_s;
+  float acc_c, acc_s;
+  uint32_t n;
+} Audio_ToneLevel;
+
+void Audio_ToneLevelInit(Audio_ToneLevel *t, float hz, float fs);
+
+/* Add one sample (24-bit units). */
+void Audio_ToneLevelAdd(Audio_ToneLevel *t, int32_t sample);
+
+/* Level of the tone since the last reset, in dBFS as a sine peak (-140 if nothing
+ * was added), then starts a new measurement. */
+float Audio_ToneLevelTake(Audio_ToneLevel *t);
+
 /* ---- Spectrum: 512-point FFT with a Hann window, split into small steps ----
  * Each Audio_SpectrumStep() call does a bounded amount of work (a few us on the
  * STM32) so it can run once per audio frame without missing samples. */

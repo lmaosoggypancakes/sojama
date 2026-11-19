@@ -24,7 +24,9 @@
 #include "adau1372.h"
 #include "audio_clip.h"
 #include "audio.h"
+#include "anc.h"
 #include "uart_comm.h"
+#include <math.h>
 #include <string.h>
 
 /* USER CODE END Includes */
@@ -70,11 +72,79 @@ static const ADAU1372_ConfigTypeDef codec_cfg = {
 
 /* What plays when not recording or playing back, changeable from the debugger:
  * 0 = song clip, 1 = mic passthrough (mic 1 left, mic 2 right), 2 = silence,
- * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL). */
-volatile uint8_t audio_mode = 2;
+ * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL),
+ * 4 = ANC demo (see below), 5 = speaker identification test (see below),
+ * 6 = speaker 1 crosstalk test (see below). */
+volatile uint8_t audio_mode = 3;
 #define TONE_HZ    1000.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
+
+/* ANC demo (audio_mode 4), feedforward FxLMS (anc.c):
+ *   mic 1 (AIN0)       = reference mic: put it near the noise source (speaker 2)
+ *   mic 2 (AIN1)       = error / feedback mic: put it where you want quiet
+ *   speaker 1 (left)   = anti-noise: aim it at mic 2
+ *   speaker 2 (right)  = noise source: a tone at ANC_HZ
+ * Start-up (3.5 s, speaker 2 silent): 0.5 s of silence to measure mic 2's background,
+ * then 3 s of quiet white noise on speaker 1 to learn the speaker 1 -> mic 2 path. The
+ * result is sent as "ANC,cal,<snr>,<ok>": if mic 2 hears speaker 1 too poorly over its
+ * own background (anc.cal_snr_db below -10 dB), the path model is not trusted and ANC
+ * stays off (ok = 0) rather than making things worse. Then ANC stays on (blue LED, LD2)
+ * and mic 2's level is sent every 3 s as "ANC,on,<level>" in tenths of a dB.
+ * Set ANC_CONTINUOUS to 0 to alternate 3 s off / 3 s on instead, which also reports
+ * "ANC,off,<level>" and "ANC,on,<level>,<reduction>" (anc.reduction_db). */
+#define ANC_CONTINUOUS  1
+/* 1 = speaker 2 plays the ANC_HZ noise tone; 0 = no built-in noise (use an outside
+ * source, e.g. a phone, near mic 1). */
+#define ANC_PLAY_NOISE  0
+#define ANC_HZ          500.0f
+#define ANC_NOISE_LEVEL 0.25f    /* -12 dBFS */
+#define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
+Anc anc;
+/* Anc_Process() execution time, from the DWT cycle counter (160 cycles = 1 us; one
+ * frame is 3333 cycles, a 1 ms block 160000). All-time maxima per ANC phase, plus a
+ * 1 s window sent over UART as "TIME,<avg>,<max>,<isr max>" (cycles; the window's
+ * average and maximum per call, and the longest 1 ms block processing time). Write 0
+ * to the maxima in Live Watch to restart them. */
+volatile uint32_t anc_cycles_last;
+volatile uint32_t anc_cycles_max_cal;   /* calibration (quiet + white noise) */
+volatile uint32_t anc_cycles_max_off;   /* OFF periods (alternating mode only) */
+volatile uint32_t anc_cycles_max_on;    /* ANC running */
+static uint32_t anc_win_sum;
+static uint32_t anc_win_count;
+static uint32_t anc_win_max;
+static Audio_Tone anc_noise;
+static uint8_t anc_last_mode = 0xFF;
+
+/* Speaker identification test (audio_mode 5): 1 s of a low tone (440 Hz) on speaker 1
+ * (left, pins 22/21) with the green LED, then 1 s of a high tone (880 Hz) on speaker 2
+ * (right, pins 26/25) with the blue LED, repeating. Each switch is also sent over UART
+ * as "SPK,1,left,low" / "SPK,2,right,high". */
+#define SPK_ID_FRAMES 48000U
+static Audio_Tone spk_tone[2];
+static uint32_t spk_frames;
+static volatile uint8_t spk_report;   /* 1 or 2: speaker that just started, for the UART */
+
+/* Crosstalk test (audio_mode 6): how strongly the anti-noise speaker (speaker 1) reaches
+ * each mic. Speaker 1 plays a XTALK_HZ tone for 2 s, then is silent for 2 s, repeating;
+ * speaker 2 stays silent. During each period (after XTALK_SETTLE) the level of XTALK_HZ
+ * at each mic is measured, so other sounds in the room are ignored. Results, in dBFS:
+ * xtalk_on_db[mic] / xtalk_off_db[mic], and their difference xtalk_gain_db[mic] (how far
+ * speaker 1 lifts that mic above its background at XTALK_HZ). Sent over UART after
+ * each period as "XTALK,<on|off>,<mic1>,<mic2>" in tenths of a dB. */
+#define XTALK_HZ       200.0f
+#define XTALK_LEVEL    0.25f      /* -12 dBFS */
+#define XTALK_FRAMES   96000U     /* 2 s per period */
+#define XTALK_SETTLE   9600U      /* 0.2 s ignored at the start of each period */
+static Audio_Tone xtalk_tone;
+static Audio_ToneLevel xtalk_level[2];
+static uint32_t xtalk_frames;
+static uint8_t xtalk_on;
+volatile float xtalk_on_db[2];
+volatile float xtalk_off_db[2];
+volatile float xtalk_gain_db[2];
+static volatile uint8_t xtalk_report;    /* set when a period's levels are ready */
+static uint8_t xtalk_report_on;
 /* Mic levels, updated every 100 ms: [0] = AIN0 (TDM slot 0), [1] = AIN1 (slot 1).
  * Watch mic_meter[n].peak_pct while talking. */
 volatile Audio_Meter mic_meter[2];
@@ -100,8 +170,9 @@ static DMA_QListTypeDef dma_queue_sai1_a;
 static DMA_QListTypeDef dma_queue_sai1_b;
 /* Data streamed to the PC over UART, changeable from the debugger. Either stream
  * turns off the UART test counter.
- * 1 = mic levels (Tests/mic_plot.py): every 50 ms "MIC,<peak1>,<peak2>\r\n", each peak
- *     the largest |sample - dc| of that mic in the period, 0..8388608 (full scale).
+ * 1 = mic levels (Tests/mic_plot.py): every 50 ms "MIC,<peak1>,<peak2>[,<anc>]\r\n", each
+ *     peak the largest |sample - dc| of that mic in the period, 0..8388608 (full scale);
+ *     <anc> is added while the ANC demo runs: 0 = calibrating, 1 = off, 2 = on.
  * 2 = spectrum (Tests/fft_plot.py): "FFT,<mic 0|1>,<v0>,...,<v255>\r\n", bin k at
  *     k * 93.75 Hz, each value the bin level in -dBFS (0..140). Alternates mics. */
 volatile uint8_t stream_mode = 2;
@@ -111,6 +182,8 @@ static uint32_t stream_peak[2];
 static uint32_t stream_frames;
 static uint32_t mic_report[2];
 static volatile uint8_t mic_report_ready;
+/* ANC phase at report time (0 = calibrating, 1 = off, 2 = on), or 0xFF when ANC is not running. */
+static uint8_t mic_report_anc;
 
 /* Spectrum stream: the audio interrupt collects SPEC_N samples of mic spec_ch while
  * spec_collecting is set; the main loop then runs the FFT, formats and sends it. */
@@ -122,7 +195,8 @@ static size_t spec_len;
 static Audio_Clip clip = { audio_clip, AUDIO_CLIP_LEN, 0, 0, 2 };
 
 /* Record / play back both mics. Record: button from PC8 to GND, or the B1 user button
- * (PC13, high when pressed). Play: button from PC9 to GND. PC8/PC9 use internal pull-ups. Red LD3 (PG2) flashes while
+ * (PC13, high when pressed). Playback starts automatically when the 10 s recording ends;
+ * it can also be replayed with a button from PC9 to GND. PC8/PC9 use internal pull-ups. Red LD3 (PG2) flashes while
  * recording, green LD1 (PC7) is on during playback. Stored at 16 kHz (1/3 of 48 kHz)
  * so 10 s of both mics fits in RAM. */
 #define REC_SECONDS     10U
@@ -148,6 +222,10 @@ static Audio_Clip rec_clip[2];
 volatile uint8_t rec_split_test = 0;
 #define REC_SPLIT_FRAMES (REC_SECONDS * 48000U / 2U)
 static Audio_Button rec_button, play_button;
+/* Tone mode (audio_mode = 3): the B1 user button (PC13) turns the tone on and off
+ * instead of starting a recording. Blue LD2 (PB7) is on while the tone plays. */
+static Audio_Button tone_button;
+volatile uint8_t tone_enabled = 1;
 /* Record / playback state, used only by the audio interrupt. */
 static uint32_t play_left;
 static uint32_t led_count;
@@ -369,6 +447,20 @@ static HAL_StatusTypeDef Audio_Start(void)
  * slot 1), tx receives the matching speaker samples. Runs in the DMA interrupt. While
  * this block of rx was being received, the DMA was playing the other half of tx, so
  * this tx half is played about 1 ms from now. */
+/* Start playing the last recording (called from the audio interrupt). */
+static void Audio_StartPlayback(void)
+{
+  for (uint32_t ch = 0; ch < 2; ch++)
+  {
+    /* In the split test both outputs play the single track in rec_buf[0]. */
+    uint32_t src = rec_split_test ? 0U : ch;
+    rec_clip[ch] = (Audio_Clip){ rec_buf[src], recorder[src].len, 0, 0, REC_RATIO };
+  }
+  play_left = recorder[0].len * REC_RATIO;
+  app_state = APP_PLAYING;
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_SET);
+}
+
 static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
 {
   uint32_t t_start = DWT->CYCCNT;
@@ -388,8 +480,18 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       }
     }
 
+    uint8_t b1_raw = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET);
+    uint8_t tone_mode = (audio_mode == 3) && (app_state == APP_IDLE);
+    if (Audio_ButtonPressed(&tone_button, tone_mode && b1_raw))
+    {
+      tone_enabled = !tone_enabled;
+    }
+    if (tone_mode)
+    {
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, tone_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
     uint8_t rec_raw = (HAL_GPIO_ReadPin(REC_BTN_PORT, REC_BTN_PIN) == GPIO_PIN_RESET)
-                      || (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET);
+                      || (!tone_mode && b1_raw);
     if (Audio_ButtonPressed(&rec_button, rec_raw))
     {
       Audio_RecStart(&recorder[0]);
@@ -402,15 +504,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (Audio_ButtonPressed(&play_button, HAL_GPIO_ReadPin(PLAY_BTN_PORT, PLAY_BTN_PIN) == GPIO_PIN_RESET)
         && app_state != APP_RECORDING && recorder[0].len > 0)
     {
-      for (uint32_t ch = 0; ch < 2; ch++)
-      {
-        /* In the split test both outputs play the single track in rec_buf[0]. */
-        uint32_t src = rec_split_test ? 0U : ch;
-        rec_clip[ch] = (Audio_Clip){ rec_buf[src], recorder[src].len, 0, 0, REC_RATIO };
-      }
-      play_left = recorder[0].len * REC_RATIO;
-      app_state = APP_PLAYING;
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_SET);
+      Audio_StartPlayback();
     }
 
     int32_t out[2] = { 0, 0 };
@@ -447,9 +541,10 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       }
       if (full)
       {
-        app_state = APP_IDLE;
+        /* Recording done: play it back straight away. */
         HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+        Audio_StartPlayback();
       }
     }
     else if (app_state == APP_PLAYING)
@@ -474,9 +569,102 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
     else if (audio_mode == 3)
     {
-      out[0] = Audio_ToneNext(&tone);
+      out[0] = tone_enabled ? Audio_ToneNext(&tone) : 0;
       out[1] = out[0];
     }
+    else if (audio_mode == 4)
+    {
+      if (anc_last_mode != 4)
+      {
+        /* Entering the demo: start again from calibration. */
+        Anc_Init(&anc, 48000.0f, ANC_PROBE_LEVEL);
+        anc.continuous = ANC_CONTINUOUS;
+        Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
+      }
+      Anc_Phase phase_before = anc.phase;
+      uint32_t t_anc = DWT->CYCCNT;
+      float anti = Anc_Process(&anc, (float)mic[0] * (1.0f / 8388608.0f),
+                               (float)mic[1] * (1.0f / 8388608.0f));
+      uint32_t dt = DWT->CYCCNT - t_anc;
+      anc_cycles_last = dt;
+      volatile uint32_t *phase_max = (phase_before == ANC_CALIBRATE) ? &anc_cycles_max_cal
+                                     : (phase_before == ANC_OFF) ? &anc_cycles_max_off : &anc_cycles_max_on;
+      if (dt > *phase_max)
+      {
+        *phase_max = dt;
+      }
+      anc_win_sum += dt;
+      anc_win_count++;
+      if (dt > anc_win_max)
+      {
+        anc_win_max = dt;
+      }
+      /* Speaker 1 = anti-noise, speaker 2 = noise source. The noise source must be
+       * silent while the speaker 1 -> mic 2 path is learned. */
+      out[0] = (int32_t)(anti * 8388607.0f);
+      out[1] = (ANC_PLAY_NOISE && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
+      /* Blue LED: ANC actually running (not when calibration was judged untrustworthy). */
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, (anc.phase == ANC_ON && anc.cal_ok) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
+    else if (audio_mode == 5)
+    {
+      if (anc_last_mode != 5)
+      {
+        Audio_ToneSet(&spk_tone[0], 440.0f, 48000.0f, 0.25f);
+        Audio_ToneSet(&spk_tone[1], 880.0f, 48000.0f, 0.25f);
+        spk_frames = 0;
+      }
+      uint32_t which = (spk_frames < SPK_ID_FRAMES) ? 0U : 1U;
+      if (spk_frames == 0U || spk_frames == SPK_ID_FRAMES)
+      {
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, which == 0U ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, which == 1U ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        spk_report = (uint8_t)(which + 1U);
+      }
+      out[which] = Audio_ToneNext(&spk_tone[which]);
+      if (++spk_frames == 2U * SPK_ID_FRAMES)
+      {
+        spk_frames = 0;
+      }
+    }
+    else if (audio_mode == 6)
+    {
+      if (anc_last_mode != 6)
+      {
+        Audio_ToneSet(&xtalk_tone, XTALK_HZ, 48000.0f, XTALK_LEVEL);
+        Audio_ToneLevelInit(&xtalk_level[0], XTALK_HZ, 48000.0f);
+        Audio_ToneLevelInit(&xtalk_level[1], XTALK_HZ, 48000.0f);
+        xtalk_frames = 0;
+        xtalk_on = 1;
+      }
+      out[0] = xtalk_on ? Audio_ToneNext(&xtalk_tone) : 0;
+      if (xtalk_frames >= XTALK_SETTLE)
+      {
+        Audio_ToneLevelAdd(&xtalk_level[0], mic[0]);
+        Audio_ToneLevelAdd(&xtalk_level[1], mic[1]);
+      }
+      if (++xtalk_frames == XTALK_FRAMES)
+      {
+        volatile float *dst = xtalk_on ? xtalk_on_db : xtalk_off_db;
+        for (uint32_t ch = 0; ch < 2; ch++)
+        {
+          dst[ch] = Audio_ToneLevelTake(&xtalk_level[ch]);
+          xtalk_gain_db[ch] = xtalk_on_db[ch] - xtalk_off_db[ch];
+        }
+        xtalk_report_on = xtalk_on;
+        xtalk_report = 1;
+        xtalk_on ^= 1U;
+        xtalk_frames = 0;
+      }
+    }
+    uint8_t mode_now = (app_state == APP_IDLE) ? audio_mode : 0xFF;
+    if (anc_last_mode == 5 && mode_now != 5)
+    {
+      /* Leaving the speaker test: its LEDs off. */
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+    }
+    anc_last_mode = mode_now;
     tx[2 * f] = Audio_ToSai24(out[0]);
     tx[2 * f + 1] = Audio_ToSai24(out[1]);
 
@@ -484,6 +672,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (++stream_frames >= MIC_STREAM_FRAMES)
     {
       mic_report[0] = stream_peak[0];
+      mic_report_anc = (audio_mode == 4 && app_state == APP_IDLE) ? (uint8_t)anc.phase : 0xFFU;
       mic_report[1] = stream_peak[1];
       mic_report_ready = 1;
       stream_peak[0] = 0;
@@ -679,6 +868,161 @@ int main(void)
       ADAU1372_SetDacVolume(&codec, 1, vol);
     }
 
+    /* Crosstalk test results: "XTALK,<on|off>,<mic1>,<mic2>" in tenths of a dB. */
+    if (xtalk_report && !uart_tx_busy())
+    {
+      volatile float *src = xtalk_report_on ? xtalk_on_db : xtalk_off_db;
+      uint8_t msg[48];
+      size_t n = 6;
+      memcpy(msg, "XTALK,", 6);
+      if (xtalk_report_on)
+      {
+        memcpy(&msg[n], "on", 2);
+        n += 2;
+      }
+      else
+      {
+        memcpy(&msg[n], "off", 3);
+        n += 3;
+      }
+      for (uint32_t ch = 0; ch < 2; ch++)
+      {
+        int32_t v = (int32_t)lroundf(src[ch] * 10.0f);
+        msg[n++] = ',';
+        if (v < 0)
+        {
+          msg[n++] = '-';
+          v = -v;
+        }
+        n += uart_format_uint(&msg[n], (uint32_t)v);
+      }
+      msg[n++] = '\r';
+      msg[n++] = '\n';
+      if (uart_send(msg, n))
+      {
+        xtalk_report = 0;
+      }
+    }
+
+    /* Speaker identification test: say which speaker just started. */
+    if (spk_report && !uart_tx_busy())
+    {
+      const char *msg = (spk_report == 1U) ? "SPK,1,left,low\r\n" : "SPK,2,right,high\r\n";
+      if (uart_send((const uint8_t *)msg, strlen(msg)))
+      {
+        spk_report = 0;
+      }
+    }
+
+    /* Anc_Process() timing, once a second while the ANC demo runs. */
+    static uint32_t time_last_ms;
+    static uint8_t time_msg[48];
+    static size_t time_msg_len;
+    if (audio_mode == 4 && HAL_GetTick() - time_last_ms >= 1000U)
+    {
+      time_last_ms = HAL_GetTick();
+      /* Take and reset the window atomically with respect to the audio interrupt. */
+      __disable_irq();
+      uint32_t sum = anc_win_sum, count = anc_win_count, wmax = anc_win_max;
+      anc_win_sum = 0;
+      anc_win_count = 0;
+      anc_win_max = 0;
+      __enable_irq();
+      if (count != 0U)
+      {
+        size_t n = 5;
+        memcpy(time_msg, "TIME,", 5);
+        n += uart_format_uint(&time_msg[n], sum / count);
+        time_msg[n++] = ',';
+        n += uart_format_uint(&time_msg[n], wmax);
+        time_msg[n++] = ',';
+        n += uart_format_uint(&time_msg[n], audio_isr_max_cycles);
+        time_msg[n++] = '\r';
+        time_msg[n++] = '\n';
+        time_msg_len = n;
+      }
+    }
+    if (time_msg_len != 0U && !uart_tx_busy() && uart_send(time_msg, time_msg_len))
+    {
+      time_msg_len = 0;
+    }
+
+    /* ANC calibration result: "ANC,cal,<snr>,<1 = ANC on | 0 = kept off>,<leak removed>",
+     * dB in tenths. */
+    if (anc.report && anc.report_phase == ANC_CALIBRATE && !uart_tx_busy())
+    {
+      int32_t snr = (int32_t)lroundf(anc.cal_snr_db * 10.0f);
+      uint8_t msg[32];
+      size_t n = 8;
+      memcpy(msg, "ANC,cal,", 8);
+      if (snr < 0)
+      {
+        msg[n++] = '-';
+        snr = -snr;
+      }
+      n += uart_format_uint(&msg[n], (uint32_t)snr);
+      msg[n++] = ',';
+      msg[n++] = anc.cal_ok ? '1' : '0';
+      /* How much of the anti-noise leaking into the reference mic is removed. */
+      int32_t leak = (int32_t)lroundf(anc.leak_reduction_db * 10.0f);
+      msg[n++] = ',';
+      if (leak < 0)
+      {
+        msg[n++] = '-';
+        leak = -leak;
+      }
+      n += uart_format_uint(&msg[n], (uint32_t)leak);
+      msg[n++] = '\r';
+      msg[n++] = '\n';
+      if (uart_send(msg, n))
+      {
+        anc.report = 0;
+      }
+    }
+
+    /* ANC demo results: one line per measured period, retried until the UART is free. */
+    if (anc.report && anc.report_phase != ANC_CALIBRATE && !uart_tx_busy())
+    {
+      uint8_t was_off = (anc.report_phase == ANC_OFF);
+      int32_t lvl = (int32_t)lroundf((was_off ? anc.level_off_db : anc.level_on_db) * 10.0f);
+      int32_t red = (int32_t)lroundf(anc.reduction_db * 10.0f);
+      uint8_t msg[48];
+      size_t n = 0;
+      if (was_off)
+      {
+        memcpy(msg, "ANC,off,", 8);
+        n = 8;
+      }
+      else
+      {
+        memcpy(msg, "ANC,on,", 7);
+        n = 7;
+      }
+      if (lvl < 0)
+      {
+        msg[n++] = '-';
+        lvl = -lvl;
+      }
+      n += uart_format_uint(&msg[n], (uint32_t)lvl);
+      if (!was_off && !anc.continuous)
+      {
+        /* Alternating mode: the reduction against the OFF period before it. */
+        msg[n++] = ',';
+        if (red < 0)
+        {
+          msg[n++] = '-';
+          red = -red;
+        }
+        n += uart_format_uint(&msg[n], (uint32_t)red);
+      }
+      msg[n++] = '\r';
+      msg[n++] = '\n';
+      if (uart_send(msg, n))
+      {
+        anc.report = 0;
+      }
+    }
+
     if (mic_report_ready)
     {
       mic_report_ready = 0;
@@ -691,6 +1035,12 @@ int main(void)
         n += uart_format_uint(&msg[n], mic_report[0]);
         msg[n++] = ',';
         n += uart_format_uint(&msg[n], mic_report[1]);
+        if (mic_report_anc != 0xFFU)
+        {
+          /* ANC demo running: add its phase so the plot can mark the ON periods. */
+          msg[n++] = ',';
+          n += uart_format_uint(&msg[n], mic_report_anc);
+        }
         msg[n++] = '\r';
         msg[n++] = '\n';
         uart_send(msg, n);

@@ -146,6 +146,52 @@ int32_t Audio_ToneNext(Audio_Tone *t)
   return (int32_t)(v * t->amp);
 }
 
+/* ---- Tone level ---------------------------------------------------------- */
+
+void Audio_ToneLevelInit(Audio_ToneLevel *t, float hz, float fs)
+{
+  float w = 6.28318530718f * hz / fs;
+  t->c = 1.0f;
+  t->s = 0.0f;
+  t->rot_c = cosf(w);
+  t->rot_s = sinf(w);
+  t->acc_c = 0.0f;
+  t->acc_s = 0.0f;
+  t->n = 0;
+}
+
+void Audio_ToneLevelAdd(Audio_ToneLevel *t, int32_t sample)
+{
+  float x = (float)sample * (1.0f / 8388608.0f);
+  t->acc_c += x * t->c;
+  t->acc_s += x * t->s;
+  t->n++;
+  /* Advance the oscillator; the correction term keeps its amplitude at 1. */
+  float nc = t->c * t->rot_c - t->s * t->rot_s;
+  float ns = t->s * t->rot_c + t->c * t->rot_s;
+  float k = 1.5f - 0.5f * (nc * nc + ns * ns);
+  t->c = nc * k;
+  t->s = ns * k;
+}
+
+float Audio_ToneLevelTake(Audio_ToneLevel *t)
+{
+  float db = -140.0f;
+  if (t->n != 0U)
+  {
+    /* Amplitude = 2/N * |sum(x * e^-jwn)|. */
+    float amp = 2.0f * sqrtf(t->acc_c * t->acc_c + t->acc_s * t->acc_s) / (float)t->n;
+    if (amp > 1e-7f)
+    {
+      db = 20.0f * log10f(amp);
+    }
+  }
+  t->acc_c = 0.0f;
+  t->acc_s = 0.0f;
+  t->n = 0;
+  return db;
+}
+
 /* ---- Spectrum ------------------------------------------------------------ */
 
 #define SPEC_BUTTERFLIES_PER_STEP 16U

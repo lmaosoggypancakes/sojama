@@ -49,10 +49,18 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/audio_clip.c
     Core/Src/audio.c
     Core/Src/uart_comm.c
+    Core/Src/anc.c
     # UART HAL driver (USART1 is set up in uart_comm.c, not in CubeMX)
     Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_uart.c
     Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_uart_ex.c
 )
+
+# Signal processing runs in the audio interrupt and is too slow unoptimized (-O0 is
+# about 4x over the per-frame budget for ANC), so always build it with -O2.
+set_source_files_properties(Core/Src/anc.c Core/Src/audio.c PROPERTIES COMPILE_OPTIONS "-O2")
+# anc.c runs its per-sample code from RAM (section .data_anc_ramfunc, copied with .data
+# at start-up), which makes the RAM load segment executable; that is intended.
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,--no-warn-rwx-segments)
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE

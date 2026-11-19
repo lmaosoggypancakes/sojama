@@ -220,6 +220,27 @@ int main(void)
   CHECK(spec.db[tbin] >= 12 && spec.db[tbin] <= 14);   /* -12 dBFS less up to 1.4 dB off-bin loss */
   printf("tone: %d zero crossings in 1 s, peak bin %d at -%d dBFS\n", crossings, tpeak, spec.db[tpeak]);
 
+  /* Tone level: measures one frequency and ignores others */
+  Audio_ToneLevel tl;
+  Audio_Tone src, other;
+  Audio_ToneLevelInit(&tl, 200.0f, 48000.0f);
+  Audio_ToneSet(&src, 200.0f, 48000.0f, 0.1f);       /* -20 dBFS at 200 Hz */
+  Audio_ToneSet(&other, 1000.0f, 48000.0f, 0.5f);    /* -6 dBFS at 1 kHz, must be ignored */
+  for (int i = 0; i < 96000; i++)
+  {
+    Audio_ToneLevelAdd(&tl, Audio_ToneNext(&src) + Audio_ToneNext(&other) + 5000);   /* + DC */
+  }
+  float lvl = Audio_ToneLevelTake(&tl);
+  CHECK(fabsf(lvl + 20.0f) < 0.2f);
+  for (int i = 0; i < 96000; i++)
+  {
+    Audio_ToneLevelAdd(&tl, Audio_ToneNext(&other));
+  }
+  float rejected = Audio_ToneLevelTake(&tl);
+  CHECK(rejected < -80.0f);
+  CHECK(Audio_ToneLevelTake(&tl) == -140.0f);      /* nothing added since the last take */
+  printf("tone level: 200 Hz at %.2f dBFS (expected -20), 1 kHz alone reads %.1f dBFS\n", lvl, rejected);
+
   printf("audio tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
   return fails != 0;
 }
