@@ -57,6 +57,11 @@ static Anc anc;   /* large: keep off the stack */
 static float max_anti;
 
 static uint8_t neutralize = 1;
+/* The simulated noise is loud (-12 dBFS tones), so most cases need more anti-noise than
+ * the firmware's hearing-safety limit allows; they run with a high limit. */
+static float test_max_out = 0.9f;
+static float quiet_s = 0.0f;   /* noise source silent this long after calibration */
+static float max_anti_quiet;   /* largest anti-noise during that silence */
 #define TEST_MU_W 0.005f   /* the algorithm's tuned step size; the firmware's may differ */
 
 static void run(const Room *r, float seconds, uint8_t continuous)
@@ -70,13 +75,20 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   anc.continuous = continuous;
   anc.neutralize = neutralize;
   anc.mu_w = TEST_MU_W;
+  anc.max_out = test_max_out;
   max_anti = 0.0f;
+  max_anti_quiet = 0.0f;
+  int quiet_end = -1;
   for (int n = 0; n < (int)(seconds * FS); n++)
   {
+    uint8_t was_cal = (anc.phase == ANC_CALIBRATE);
     float anti = Anc_Process(&anc, ref, err);
     if (anc.phase != ANC_CALIBRATE && fabsf(anti) > max_anti) max_anti = fabsf(anti);
     /* The noise source is silent during calibration, as the firmware does. */
-    float noise = (anc.phase == ANC_CALIBRATE) ? 0.0f : noise_sample(r->noise, n);
+    if (anc.phase != ANC_CALIBRATE && quiet_end < 0) quiet_end = n + (int)(quiet_s * FS);
+    uint8_t quiet = (anc.phase == ANC_CALIBRATE) || n < quiet_end;
+    if (!was_cal && quiet && fabsf(anti) > max_anti_quiet) max_anti_quiet = fabsf(anti);
+    float noise = quiet ? 0.0f : noise_sample(r->noise, n);
     noise_h[n % HIST] = noise;
     anti_h[n % HIST] = anti;
     float hiss = 1e-4f * rnd();   /* about -80 dBFS */
@@ -179,6 +191,30 @@ int main(void)
          leaky_wb.name, wb_without, anc.reduction_db, anc.leak_reduction_db);
   CHECK(anc.reduction_db > 8.0f);
   CHECK(anc.reduction_db > wb_without + 3.0f);
+
+  /* Quiet room for 5 s after calibration (only -80 dBFS hiss), then the tone starts.
+   * The filter must not wander off on the hiss and then blast the tone out amplified. */
+  quiet_s = 5.0f;
+  run(&tone, CAL_S + 5.0f + 10.0f, 1);
+  quiet_s = 0.0f;
+  printf("%-34s quiet 5 s first: max anti while quiet %.4f, max %.2f, on %6.1f dBFS, resets %u\n",
+         tone.name, max_anti_quiet, max_anti, anc.level_on_db, (unsigned)anc.resets);
+  CHECK(max_anti_quiet < 0.01f);
+  CHECK(max_anti < 0.6f);          /* no burst at the limit when the tone starts */
+  CHECK(anc.level_on_db < off - 20.0f);
+  CHECK(anc.resets == 0);
+
+  /* Hearing safety: the firmware's limit (-12 dBFS) is below the ~0.33 this tone needs.
+   * The anti-noise must never exceed the limit, must not pump through resets, and should
+   * still cancel part of the tone. */
+  test_max_out = 0.25f;
+  run(&tone, CAL_S + 15.0f, 1);
+  test_max_out = 0.9f;
+  printf("%-34s limit 0.25: max anti %.3f, resets %u, on %6.1f dBFS vs off %6.1f\n",
+         tone.name, max_anti, (unsigned)anc.resets, anc.level_on_db, off);
+  CHECK(max_anti <= 0.25f + 1e-6f);
+  CHECK(anc.resets == 0);
+  CHECK(anc.level_on_db < off - 3.0f);
 
   printf("anc tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
   return fails != 0;

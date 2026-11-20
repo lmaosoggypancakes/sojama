@@ -10,21 +10,51 @@
 #define ANC_MU_S_FAST   0.05f    /* first 0.5 s of calibration: S_hat converges in ~0.1 s */
 #define ANC_MU_S        0.005f   /* rest of calibration: smaller steps average out interference */
 #define ANC_MIN_CAL_SNR_DB (-10.0f) /* below this the path model is too noisy to use */
-// #define ANC_MU_W        0.005f   /* W settles in roughly 0.1-0.5 s */
-#define ANC_MU_W        0.0001f   /* W settles in roughly 0.1-0.5 s */
+/* W step (normalized). 0.005 settles in ~0.1-0.5 s in simulation but leaves little
+ * margin for a secondary path model that is slightly off on the real setup; 0.001 is
+ * slower (~1-2 s) and more forgiving. */
+#define ANC_MU_W        0.001f
 #define ANC_LEAK        2e-5f    /* W decays with a ~1 s time constant if nothing drives it */
 #define ANC_DC_POLE     0.995f   /* DC blocker corner ~40 Hz at 48 kHz */
-#define ANC_MAX_OUT     0.9f     /* anti-noise limit */
+/* Anti-noise limit: -12 dBFS, the level of the test tones. The loudest the speaker can
+ * ever play during ANC, even if the filter runs away. Raise only with care. */
+#define ANC_MAX_OUT     0.25f
+/* When W would play more than the limit, W is scaled down so it plays exactly the limit
+ * (output-constrained FxLMS). A noise too loud to cancel fully is then cancelled partly
+ * and steadily, instead of W pumping between the limit and a reset. */
+/* Floor on the filtered reference power (per sample) in the W step normalization.
+ * Without it a quiet room (power near 0) makes every step huge: W wanders far on
+ * background noise and the next real sound comes out amplified. Set at the end of
+ * calibration to the reference mic's own background (measured in the silent start)
+ * passed through s_hat, times ANC_XF_FLOOR_GAIN, so any real sound adapts at full speed
+ * and only silence is slowed. A fixed floor was too high for a weak reference and
+ * starved the adaptation. ANC_XF_POWER_MIN is a lower bound for a perfectly silent mic. */
+#define ANC_XF_FLOOR_GAIN 4.0f    /* +6 dB */
+/* Weight of the raw-reference term in the step normalization (see anc_step). It only
+ * needs to cover the first few ms of a new sound; larger slows adaptation at
+ * frequencies where the speaker -> mic 2 path is weak. */
+#define ANC_REF_NORM_WEIGHT 0.1f
+#define ANC_XF_POWER_MIN  1e-12f
+/* Runaway detector: if the anti-noise keeps hitting the limit (more than 1 sample in 5
+ * for a while; a howl through the speaker 1 -> mic 1 leak clips on every peak), W has
+ * run away: clear it and start adapting again. Always clipping trips it in 25 ms. */
+#define ANC_CLIP_RESET  4800U
 #define ANC_EPS         1e-9f
 #ifndef ANC_MU_F
 #define ANC_MU_F        0.01f    /* feedback model learning step (second half of calibration) */
 #endif
+/* 1 = learn the anti-noise -> reference mic leak during calibration and subtract it
+ * while ANC runs (feedback neutralization); 0 = off. Can also be set per instance with
+ * a->neutralize before calibration ends. */
+#define ANC_NEUTRALIZE  0
 #define ANC_F_LEAD      24U      /* feedback model starts this many samples before the
                                     secondary path peak (the reference mic has no air delay) */
 
-/* On the STM32, run the per-sample code from SRAM (copied there with .data at start-up)
- * to avoid flash wait states. */
-#if defined(__arm__)
+/* 1 = run the per-sample code from SRAM (copied there with .data at start-up). Off: on
+ * the STM32U5 the CPU fetches SRAM code over the same bus as the data it works on, so it
+ * is slower than flash through the instruction cache, which has its own bus. */
+#define ANC_RUN_FROM_RAM 0
+#if defined(__arm__) && ANC_RUN_FROM_RAM
 #define ANC_RAMFUNC __attribute__((section(".data_anc_ramfunc"), noinline))
 #else
 #define ANC_RAMFUNC
@@ -38,14 +68,17 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->min_cal_snr_db = ANC_MIN_CAL_SNR_DB;
   a->mu_w = ANC_MU_W;
   a->leak = ANC_LEAK;
+  a->xf_floor = 1e-6f;   /* replaced at the end of calibration */
+  a->max_out = ANC_MAX_OUT;
   a->continuous = 1;
+  a->enabled = 1;
   a->settle = (uint32_t)(0.5f * fs);
   a->quiet_len = (uint32_t)(0.5f * fs);
   a->cal_len = (uint32_t)(3.0f * fs);
   a->period_len = (uint32_t)(3.0f * fs);
   a->measure_len = (uint32_t)(1.0f * fs);
   a->rng = 22222U;
-  a->neutralize = 1;
+  a->neutralize = ANC_NEUTRALIZE;
   a->f_offset = 1;
   a->phase = ANC_CALIBRATE;
 }
@@ -157,7 +190,7 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
   float e = dc_block(err, &a->err_x1, &a->err_y1);
   float out = 0.0f;
 
-  if (a->phase == ANC_CALIBRATE && a->t >= a->quiet_len + a->cal_len / 2U)
+  if (a->phase == ANC_CALIBRATE && a->neutralize && a->t >= a->quiet_len + a->cal_len / 2U)
   {
     /* Second half of calibration: learn the anti-noise -> reference mic leakage. */
     const float *yw = feedback_window(a);
@@ -176,7 +209,15 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     /* Remove the predicted anti-noise leakage from the reference. */
     x -= dot(a->f_hat, feedback_window(a), ANC_F_TAPS);
   }
+  uint32_t xslot = (a->xi == 0U) ? ANC_S_TAPS - 1U : a->xi - 1U;
+  float x_oldest = a->x_hist[xslot];
   float *xw = push(a->x_hist, &a->xi, ANC_S_TAPS, x);
+  a->x_energy += x * x - x_oldest * x_oldest;
+  /* Recomputed on a different sample from xf_energy, so no sample pays for both. */
+  if ((a->t & 1023U) == 512U || a->x_energy < 0.0f)
+  {
+    a->x_energy = dot(xw, xw, ANC_S_TAPS);   /* clear accumulated rounding */
+  }
 
   if (a->phase == ANC_CALIBRATE && a->t < a->quiet_len)
   {
@@ -184,6 +225,7 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
     if (a->t >= a->quiet_len / 4U)
     {
       a->quiet_acc += e * e;
+      a->quiet_ref_acc += x * x;
       a->quiet_count++;
     }
     a->t++;
@@ -230,6 +272,14 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
       a->cal_snr_db = (heard > 0.0f && background > 0.0f) ? 10.0f * log10f(heard / background)
                       : (heard > 0.0f ? 60.0f : -60.0f);
       a->cal_ok = (a->cal_snr_db >= a->min_cal_snr_db);
+      /* Step floor: the reference background through s_hat (white-noise estimate). */
+      float ref_bg = a->quiet_ref_acc / (float)(a->quiet_count ? a->quiet_count : 1U);
+      a->s_energy = dot(a->s_hat, a->s_hat, ANC_S_TAPS);
+      a->xf_floor = ANC_XF_FLOOR_GAIN * ref_bg * a->s_energy;
+      if (a->xf_floor < ANC_XF_POWER_MIN)
+      {
+        a->xf_floor = ANC_XF_POWER_MIN;
+      }
       a->leak_reduction_db = (a->leak_acc > 0.0f && a->leak_resid_acc > 0.0f)
                                ? 10.0f * log10f(a->leak_acc / a->leak_resid_acc) : 0.0f;
       a->report_phase = ANC_CALIBRATE;
@@ -242,26 +292,66 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
   /* Reference filtered through the secondary path model (kept up to date in OFF too,
    * so the history is valid when ON starts). */
   float xf = dot(a->s_hat, xw, ANC_S_TAPS);
+  /* Energy of the W window, updated as the oldest sample drops out: the slot the new
+   * sample goes into still holds the sample from ANC_W_TAPS steps ago. */
+  uint32_t slot = (a->fi == 0U) ? ANC_W_TAPS - 1U : a->fi - 1U;
+  float oldest = a->xf_hist[slot];
   float *fw = push(a->xf_hist, &a->fi, ANC_W_TAPS, xf);
-  a->xf_power += 0.001f * (xf * xf - a->xf_power);
+  a->xf_energy += xf * xf - oldest * oldest;
+  if ((a->t & 1023U) == 0U || a->xf_energy < 0.0f)
+  {
+    a->xf_energy = dot(fw, fw, ANC_W_TAPS);   /* clear accumulated rounding */
+  }
 
-  if (a->phase == ANC_ON && a->cal_ok)
+  if (a->phase == ANC_ON && a->cal_ok && a->enabled)
   {
     out = dot(a->w, xw, ANC_W_TAPS);
-    // out = 0.0f;
-    if (out > ANC_MAX_OUT)
+    float mag = fabsf(out);
+    uint8_t clipped = (mag > a->max_out);
+    float scale = 1.0f;
+    if (clipped)
     {
-      out = ANC_MAX_OUT;
+      scale = a->max_out / mag;
+      out *= scale;
     }
-    else if (out < -ANC_MAX_OUT)
+    if (clipped)
     {
-      out = -ANC_MAX_OUT;
+      a->clip_count++;
+      a->clip_score += 4U;
+    }
+    else if (a->clip_score > 0U)
+    {
+      a->clip_score--;
+    }
+    if (a->clip_score >= ANC_CLIP_RESET)
+    {
+      /* Runaway: silence the anti-noise and start over. */
+      memset(a->w, 0, sizeof(a->w));
+      a->clip_score = 0;
+      a->resets++;
+      out = 0.0f;
     }
 
-    /* FxLMS, normalized by the filtered reference power. */
-    float g = a->mu_w * e / ((float)ANC_W_TAPS * a->xf_power + ANC_EPS);
-    /* Leaky FxLMS: w = (1 - leak) * w - g * xf. */
-    axpy(a->w, 1.0f - a->leak, -g, fw, ANC_W_TAPS);
+    /* FxLMS, normalized by the energy of the filtered reference in the window (NLMS;
+     * follows sudden sounds at once), with a floor for a quiet room (see above). */
+    float p = a->xf_energy;
+    /* When a sound starts, the error mic hears it before the filtered reference has
+     * built up (s_hat delays it): also normalize by the raw reference energy through
+     * s_hat's gain, which rises as soon as the reference mic hears the sound. */
+    float p_ref = a->x_energy * a->s_energy * ((float)ANC_W_TAPS / (float)ANC_S_TAPS)
+                  * ANC_REF_NORM_WEIGHT;
+    if (p < p_ref)
+    {
+      p = p_ref;
+    }
+    if (p < (float)ANC_W_TAPS * a->xf_floor)
+    {
+      p = (float)ANC_W_TAPS * a->xf_floor;
+    }
+    float g = a->mu_w * e / p;
+    /* Leaky FxLMS: w = (1 - leak) * w - g * xf, scaled to the limit when over it. */
+    float keep = (1.0f - a->leak) * scale;
+    axpy(a->w, keep, -g, fw, ANC_W_TAPS);
   }
 
   uint32_t measure_from = a->period_len - a->measure_len;

@@ -33,7 +33,8 @@
 /* Both lengths must be multiples of 4. The cost per sample is about W + S + W
  * multiply-adds while ANC is on, run in the audio interrupt. */
 #define ANC_W_TAPS 64U    /* adaptive filter length (1.3 ms at 48 kHz) */
-#define ANC_S_TAPS 192U   /* secondary path model length (4 ms at 48 kHz) */
+#define ANC_S_TAPS 128U   /* secondary path model length (2.7 ms at 48 kHz; the path is
+                           * ~0.33 ms of buffers + codec filters + air) */
 #define ANC_F_TAPS 64U    /* feedback (anti-noise -> reference mic) model length, placed
                            * around the secondary path delay found during calibration */
 
@@ -52,7 +53,10 @@ typedef struct
   float    min_cal_snr_db; /* below this, the path model is not trusted and ANC stays off */
   float    mu_w;          /* anti-noise filter step (normalized) */
   float    leak;          /* per-sample weight decay; keeps W bounded when it cannot cancel */
+  float    max_out;       /* anti-noise limit, fraction of full scale (hearing safety) */
   uint8_t  continuous;    /* 1 = ANC stays on after calibration; 0 = alternate OFF / ON */
+  uint8_t  enabled;       /* 0 = paused: anti-noise silent and W frozen (kept, so ANC
+                             resumes where it left off); the histories stay up to date */
   uint32_t settle;        /* samples ignored at the start of each OFF / ON period */
   uint32_t quiet_len;     /* calibration: silence first, to measure the error mic background */
   uint32_t cal_len;       /* calibration: white noise on the anti-noise speaker, samples */
@@ -75,7 +79,9 @@ typedef struct
                                          blocker as the reference, every phase */
   float    y_x1, y_y1;                /* that DC blocker's state */
   uint32_t xi, ui, fi, yi;
-  float    xf_power;                  /* running average of xf^2 */
+  float    xf_energy;                 /* sum of xf^2 over the W window (running) */
+  float    x_energy;                  /* sum of reference^2 over the S window (running) */
+  float    s_energy;                  /* sum of s_hat^2 (set by calibration) */
 
   /* DC blockers for the two mics. */
   float ref_x1, ref_y1, err_x1, err_y1;
@@ -87,6 +93,9 @@ typedef struct
   float     acc;          /* sum of error^2 (or calibration residual^2) over the window */
   float     cal_err_acc;  /* sum of error^2 during calibration, for cal_residual_db */
   float     quiet_acc;    /* sum of error^2 during the silent part of calibration */
+  float     quiet_ref_acc; /* sum of reference^2 during the same silence */
+  float     xf_floor;     /* floor on the filtered reference power in the W step: the
+                             room background through s_hat, + 6 dB (set by calibration) */
   uint32_t  quiet_count;
   uint32_t  count;
 
@@ -102,6 +111,9 @@ typedef struct
                              how clearly the error mic hears the anti-noise speaker */
   uint8_t  cal_ok;        /* 1 = path model trusted; 0 = ANC stays off (anti-noise silent) */
   uint32_t cycles;        /* completed OFF+ON cycles */
+  uint32_t clip_score;    /* +4 per anti-noise sample at the output limit, -1 per other */
+  uint32_t resets;        /* times W was cleared because it ran away (debugger) */
+  uint32_t clip_count;    /* anti-noise samples that hit max_out (running total) */
   uint8_t  report;        /* set when a period's level has just been measured */
   Anc_Phase report_phase; /* which period that was (ANC_CALIBRATE, ANC_OFF or ANC_ON) */
 } Anc;

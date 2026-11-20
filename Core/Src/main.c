@@ -75,14 +75,14 @@ static const ADAU1372_ConfigTypeDef codec_cfg = {
  * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL),
  * 4 = ANC demo (see below), 5 = speaker identification test (see below),
  * 6 = speaker 1 crosstalk test (see below). */
-volatile uint8_t audio_mode = 3;
-#define TONE_HZ    1000.0f
+volatile uint8_t audio_mode = 4;
+#define TONE_HZ    200.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
 
 /* ANC demo (audio_mode 4), feedforward FxLMS (anc.c):
- *   mic 1 (AIN0)       = reference mic: put it near the noise source (speaker 2)
- *   mic 2 (AIN1)       = error / feedback mic: put it where you want quiet
+ *   mic 1 (PA3 / A0)   = reference mic: put it near the noise source (speaker 2)
+ *   mic 2 (PA2 / A1)   = error / feedback mic: put it where you want quiet
  *   speaker 1 (left)   = anti-noise: aim it at mic 2
  *   speaker 2 (right)  = noise source: a tone at ANC_HZ
  * Start-up (3.5 s, speaker 2 silent): 0.5 s of silence to measure mic 2's background,
@@ -102,9 +102,9 @@ static Audio_Tone tone;
 #define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
 Anc anc;
 /* Anc_Process() execution time, from the DWT cycle counter (160 cycles = 1 us; one
- * frame is 3333 cycles, a 1 ms block 160000). All-time maxima per ANC phase, plus a
+ * frame is 3333 cycles, a block of AUDIO_BLOCK_FRAMES 26667). All-time maxima per ANC phase, plus a
  * 1 s window sent over UART as "TIME,<avg>,<max>,<isr max>" (cycles; the window's
- * average and maximum per call, and the longest 1 ms block processing time). Write 0
+ * average and maximum per call, and the longest block processing time). Write 0
  * to the maxima in Live Watch to restart them. */
 volatile uint32_t anc_cycles_last;
 volatile uint32_t anc_cycles_max_cal;   /* calibration (quiet + white noise) */
@@ -115,6 +115,37 @@ static uint32_t anc_win_count;
 static uint32_t anc_win_max;
 static Audio_Tone anc_noise;
 static uint8_t anc_last_mode = 0xFF;
+
+/* "Is it cancelling?" for Live Watch (ANC demo, after calibration). Both mics' levels
+ * are measured every 0.5 s (dBFS, sine-equivalent; the whole signal, so play a noise
+ * louder than the room). Each measurement is filed under ANC on or paused (B1), and
+ * a window in which B1 was pressed is thrown away.
+ *   anc_mic1_db, anc_mic2_db       latest levels (reference mic, error mic)
+ *   anc_mic2_on_db / _off_db       latest error mic level with ANC on / paused
+ *   anc_reduction_db               _off - _on: how much quieter mic 2 is with ANC (> 0 =
+ *                                  cancelling, < 0 = making it louder)
+ *   anc_reduction_vs_ref_db        the same, measured relative to mic 1, so it is not
+ *                                  fooled by the noise source getting louder or quieter
+ * Toggle B1 a few times, waiting ~3 s each, and watch the reduction.
+ * Why it might not cancel (same 0.5 s windows):
+ *   anc_out_db       anti-noise level on speaker 1 (the limit, anc.max_out = 0.25, is
+ *                    -12 dBFS): near -12 = speaker 1 is as loud as allowed
+ *   anc_clip_pct     % of samples at the limit: above a few % = limited by the cap
+ *   anc_xf_db        reference mic filtered through the speaker -> mic 2 model, vs
+ *   anc_xf_floor_db  the floor on it in the step size: xf below the floor means the
+ *                    filter adapts slower than mu says (the leak then holds W small) */
+#define ANC_MEAS_FRAMES 24000U   /* 0.5 s */
+volatile float anc_mic1_db, anc_mic2_db;
+volatile float anc_mic2_on_db, anc_mic2_off_db, anc_reduction_db;
+volatile float anc_rel_on_db, anc_rel_off_db, anc_reduction_vs_ref_db;
+volatile float anc_out_db, anc_clip_pct, anc_xf_db;
+volatile float anc_xf_floor_db;   /* anc.xf_floor in the same units (set by calibration) */
+static float anc_meas_out_acc;
+static uint32_t anc_meas_clip0;
+static float anc_meas_acc[2];
+static uint32_t anc_meas_n;
+static uint8_t anc_meas_enabled;
+static uint8_t anc_meas_have_on, anc_meas_have_off;
 
 /* Speaker identification test (audio_mode 5): 1 s of a low tone (440 Hz) on speaker 1
  * (left, pins 22/21) with the green LED, then 1 s of a high tone (880 Hz) on speaker 2
@@ -145,19 +176,27 @@ volatile float xtalk_off_db[2];
 volatile float xtalk_gain_db[2];
 static volatile uint8_t xtalk_report;    /* set when a period's levels are ready */
 static uint8_t xtalk_report_on;
-/* Mic levels, updated every 100 ms: [0] = AIN0 (TDM slot 0), [1] = AIN1 (slot 1).
+/* Mic levels, updated every 100 ms: [0] = mic 1, [1] = mic 2 (PA3 / PA2 on the STM32
+ * ADC, or AIN0 / AIN1 on the codec; see MIC_SOURCE_ADC).
  * Watch mic_meter[n].peak_pct while talking. */
 volatile Audio_Meter mic_meter[2];
 volatile uint32_t audio_frames;
-/* Audio runs on SAI1 DMA: each DMA half-buffer is AUDIO_BLOCK_FRAMES frames (1 ms),
+/* Audio runs on SAI1 DMA: each DMA half-buffer is AUDIO_BLOCK_FRAMES frames (167 us),
  * processed in the DMA interrupt by Audio_ProcessBlock(). Diagnostics:
  * audio_blocks: blocks processed. audio_isr_max_cycles: longest block processing time
- * (DWT cycles, 160 = 1 us; a block is 1 ms = 160000). audio_tx_underruns: times the
+ * (DWT cycles, 160 = 1 us; a block is 167 us = 26667). audio_tx_underruns: times the
  * speaker FIFO ran empty (each one is a click). audio_sai_errors: SAI/DMA errors. */
-#define AUDIO_BLOCK_FRAMES 48U
+/* A mic sample reaches the speaker 2 blocks later (one to fill the receive half, one
+ * until the matching transmit half plays), plus the codec's filters. 8 frames = 0.33 ms
+ * through the buffers (48 frames was 2 ms), which shortens the speaker -> error mic
+ * delay ANC has to work against. Smaller blocks mean more interrupts (6000 / s). */
+#define AUDIO_BLOCK_FRAMES 8U
 #define AUDIO_BUF_WORDS    (2U * AUDIO_BLOCK_FRAMES * 2U)   /* 2 halves x frames x 2 slots */
 volatile uint32_t audio_blocks;
 volatile uint32_t audio_isr_max_cycles;
+/* Blocks whose processing took longer than a block (the speaker then plays stale data
+ * and the timing ANC relies on is broken). Should stay 0. */
+volatile uint32_t audio_overruns;
 volatile uint32_t audio_tx_underruns;
 volatile uint32_t audio_sai_errors;
 static uint32_t audio_rx_buf[AUDIO_BUF_WORDS];
@@ -168,20 +207,65 @@ static DMA_NodeTypeDef dma_node_sai1_a;
 static DMA_NodeTypeDef dma_node_sai1_b;
 static DMA_QListTypeDef dma_queue_sai1_a;
 static DMA_QListTypeDef dma_queue_sai1_b;
+
+/* Where the mic samples come from:
+ * 1 = the STM32's own ADC1 (14-bit). Mic 1 (reference) on A0 = PA3 (ADC1_IN8), mic 2
+ *     (error) on A1 = PA2 (ADC1_IN7). Wire each MAX4466 OUT straight to its pin, with no
+ *     coupling capacitor: the ADC needs the MAX4466's mid-supply bias, and the MAX4466
+ *     must run from 3.3 V (never 5 V). TIM6 triggers a conversion of both channels at the
+ *     audio rate and GPDMA1 channel 3 stores them in adc_buf. The speakers still play
+ *     through the ADAU1372 over SAI, which also sets the block timing.
+ * 0 = the ADAU1372's ADC (AIN0 / AIN1) over SAI, as before. */
+#define MIC_SOURCE_ADC 0
+/* TIM6 runs at 160 MHz / 3333 = 48004.8 Hz. PLL2 is retuned (Audio_ClockForAdc) so
+ * the SAI frame rate matches it to 0.3 ppm, so the ADC and SAI only drift apart by about
+ * one sample every 70 s; Adc_ReadBlock() absorbs that by repeating or skipping one. */
+#define ADC_TIM_PERIOD   3333U
+#define ADC_OVERSAMPLE   1          /* 1 = average 8 conversions per sample (see Adc_Start) */
+#define ADC_BUF_FRAMES   256U                    /* 5.3 ms ring of (mic 1, mic 2) pairs */
+#define ADC_LAG_TARGET   (AUDIO_BLOCK_FRAMES + 12U)  /* frames between write and read */
+#define ADC_LAG_MIN      (AUDIO_BLOCK_FRAMES + 4U)
+#define ADC_LAG_MAX      (AUDIO_BLOCK_FRAMES + 20U)
+ADC_HandleTypeDef hadc1;
+#if MIC_SOURCE_ADC
+static DMA_HandleTypeDef hdma_adc1;
+static DMA_NodeTypeDef dma_node_adc1;
+static DMA_QListTypeDef dma_queue_adc1;
+static uint32_t adc_buf[2U * ADC_BUF_FRAMES];
+static Audio_AdcIn adc_in[2];
+static uint32_t adc_rd;          /* next frame to read */
+static uint8_t adc_synced;
+#endif
+/* Diagnostics: adc_slips = one-sample corrections for clock drift (expect about one a
+ * minute), adc_resyncs = big jumps (start-up only; more means blocks were missed),
+ * adc_lag = frames between the DMA write position and the read position (about 60). */
+volatile uint32_t adc_slips;
+volatile uint32_t adc_resyncs;
+volatile uint32_t adc_lag;
+volatile HAL_StatusTypeDef adc_init_status = HAL_ERROR;
 /* Data streamed to the PC over UART, changeable from the debugger. Either stream
  * turns off the UART test counter.
  * 1 = mic levels (Tests/mic_plot.py): every 50 ms "MIC,<peak1>,<peak2>[,<anc>]\r\n", each
  *     peak the largest |sample - dc| of that mic in the period, 0..8388608 (full scale);
  *     <anc> is added while the ANC demo runs: 0 = calibrating, 1 = off, 2 = on.
  * 2 = spectrum (Tests/fft_plot.py): "FFT,<mic 0|1>,<v0>,...,<v255>\r\n", bin k at
- *     k * 93.75 Hz, each value the bin level in -dBFS (0..140). Alternates mics. */
-volatile uint8_t stream_mode = 2;
+ *     k * 93.75 Hz, each value the bin level in -dBFS (0..140). Alternates mics.
+ * 3 = compare the STM32 ADC with the ADAU1372 inputs (Tests/compare_plot.py). Four
+ *     sources: 0 = ADC mic 1 (PA3), 1 = ADC mic 2 (PA2), 2 = codec AIN0, 3 = codec AIN1.
+ *     "LVL,<s0>,<s1>,<s2>,<s3>\r\n" = peaks as in mode 1, and between them
+ *     "FFT,<source 0..3>,<v0>,...,<v255>\r\n" as in mode 2, cycling through the sources.
+ *     The codec is always captured over SAI, so this works whatever MIC_SOURCE_ADC is
+ *     (with MIC_SOURCE_ADC = 0 the ADC is not running and sources 0 and 1 copy 2 and 3). */
+volatile uint8_t stream_mode = 1;
 #define MIC_STREAM_FRAMES 2400U   /* 50 ms at 48 kHz */
-/* Written by the audio interrupt, sent by the main loop. */
-static uint32_t stream_peak[2];
+/* Written by the audio interrupt, sent by the main loop. [0..1] = the mics in use,
+ * [2..3] = the codec inputs (mode 3 only). */
+static uint32_t stream_peak[4];
 static uint32_t stream_frames;
-static uint32_t mic_report[2];
+static uint32_t mic_report[4];
 static volatile uint8_t mic_report_ready;
+/* DC of the codec inputs, for their peaks in mode 3. */
+static Audio_Meter codec_meter[2];
 /* ANC phase at report time (0 = calibrating, 1 = off, 2 = on), or 0xFF when ANC is not running. */
 static uint8_t mic_report_anc;
 
@@ -190,6 +274,10 @@ static uint8_t mic_report_anc;
 static Audio_Spectrum spectrum;
 static volatile uint8_t spec_collecting;
 static volatile uint8_t spec_ch;
+/* 1 = collect spectrum samples only while the UART is idle (and send nothing during the
+ * 10.7 ms collection), so UART TX activity cannot leak into the measurement. Set to 0
+ * in Live Watch to compare. */
+volatile uint8_t spec_quiet_uart = 1;
 static uint8_t spec_line[UART_TX_BUF_SIZE];
 static size_t spec_len;
 static Audio_Clip clip = { audio_clip, AUDIO_CLIP_LEN, 0, 0, 2 };
@@ -411,6 +499,131 @@ static HAL_StatusTypeDef Audio_DmaSetup(DMA_HandleTypeDef *hdma, DMA_Channel_Typ
   return HAL_OK;
 }
 
+/* Retune PLL2 (the SAI clock) so the SAI frame rate is 160 MHz / ADC_TIM_PERIOD as
+ * closely as possible: VCO = 16 MHz x (18 + 3554/8192) = 294.94 MHz, / 3 = 98.31 MHz,
+ * / 2048 = 48004.79 Hz (MCLK 12.289 MHz, 0.01% above 12.288, which the codec ignores).
+ * Also clocks the ADC from SYSCLK. Overrides CubeMX's PeriphCommonClock_Config(). */
+#if MIC_SOURCE_ADC
+static void Audio_ClockForAdc(void)
+{
+  RCC_PeriphCLKInitTypeDef clk = {0};
+  clk.PeriphClockSelection = RCC_PERIPHCLK_SAI1 | RCC_PERIPHCLK_ADCDAC;
+  clk.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLL2;
+  clk.AdcDacClockSelection = RCC_ADCDACCLKSOURCE_SYSCLK;   /* 160 MHz, / 4 in the ADC */
+  clk.PLL2.PLL2Source = RCC_PLLSOURCE_HSI;
+  clk.PLL2.PLL2M = 1;
+  clk.PLL2.PLL2N = 18;
+  clk.PLL2.PLL2P = 3;
+  clk.PLL2.PLL2Q = 2;
+  clk.PLL2.PLL2R = 2;
+  clk.PLL2.PLL2RGE = RCC_PLLVCIRANGE_1;
+  clk.PLL2.PLL2FRACN = 3554;
+  clk.PLL2.PLL2ClockOut = RCC_PLL2_DIVP;
+  if (HAL_RCCEx_PeriphCLKConfig(&clk) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* ADC1: both mics converted on every TIM6 update (48 kHz), stored by GPDMA1 channel 3
+ * into adc_buf as {mic 1, mic 2} pairs, forever. */
+static HAL_StatusTypeDef Adc_Start(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  ADC_ChannelConfTypeDef ch = {0};
+
+  __HAL_RCC_PWR_CLK_ENABLE();
+  HAL_PWREx_EnableVddA();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_ADC12_CLK_ENABLE();
+  __HAL_RCC_GPDMA1_CLK_ENABLE();
+  __HAL_RCC_TIM6_CLK_ENABLE();
+
+  gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+  gpio.Mode = GPIO_MODE_ANALOG;
+  gpio.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV4;          /* 40 MHz (max 55) */
+  hadc1.Init.Resolution = ADC_RESOLUTION_14B;
+  hadc1.Init.GainCompensation = 0;
+  hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
+  hadc1.Init.LowPowerAutoWait = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.NbrOfConversion = 2;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIG_T6_TRGO;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+  hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DMA_CIRCULAR;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
+  hadc1.Init.Overrun = ADC_OVR_DATA_OVERWRITTEN;
+  hadc1.Init.LeftBitShift = ADC_LEFTBITSHIFT_NONE;
+#if ADC_OVERSAMPLE
+  /* Each sample is the average of 8 back-to-back conversions: about 9 dB less random
+   * noise, and a crude anti-aliasing filter (the codec has a proper one; the ADC has
+   * none, so anything above 24 kHz on the pin folds into the audio band). */
+  hadc1.Init.OversamplingMode = ENABLE;
+  hadc1.Init.Oversampling.Ratio = 7U;                        /* OVSR + 1 = 8 */
+  hadc1.Init.Oversampling.RightBitShift = ADC_RIGHTBITSHIFT_3; /* sum / 8: still 14-bit */
+  hadc1.Init.Oversampling.TriggeredMode = ADC_TRIGGEREDMODE_SINGLE_TRIGGER;
+  hadc1.Init.Oversampling.OversamplingStopReset = ADC_REGOVERSAMPLING_CONTINUED_MODE;
+#else
+  hadc1.Init.OversamplingMode = DISABLE;
+#endif
+  hadc1.Init.TriggerFrequencyMode = ADC_TRIGGER_FREQ_HIGH;
+  hadc1.Init.VrefProtection = ADC_VREF_PPROT_NONE;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  /* 20 + ~17 cycles at 40 MHz = 0.93 us per conversion; x 8 oversampling x 2 mics =
+   * 14.8 us per frame (a frame is 20.8 us). */
+  ch.SamplingTime = ADC_SAMPLETIME_20CYCLES;
+  ch.SingleDiff = ADC_SINGLE_ENDED;
+  ch.OffsetNumber = ADC_OFFSET_NONE;
+  ch.Offset = 0;
+  ch.Channel = ADC_CHANNEL_8;          /* PA3 = A0: mic 1 (reference) */
+  ch.Rank = ADC_REGULAR_RANK_1;
+  if (HAL_ADC_ConfigChannel(&hadc1, &ch) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+  ch.Channel = ADC_CHANNEL_7;          /* PA2 = A1: mic 2 (error) */
+  ch.Rank = ADC_REGULAR_RANK_2;
+  if (HAL_ADC_ConfigChannel(&hadc1, &ch) != HAL_OK
+      || HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET_LINEARITY, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  if (Audio_DmaSetup(&hdma_adc1, GPDMA1_Channel3, &dma_node_adc1, &dma_queue_adc1,
+                     GPDMA1_REQUEST_ADC1, DMA_PERIPH_TO_MEMORY) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+  __HAL_LINKDMA(&hadc1, DMA_Handle, hdma_adc1);
+  if (HAL_ADC_Start_DMA(&hadc1, adc_buf, 2U * ADC_BUF_FRAMES) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+  /* The DMA's half / full interrupts are not used (the buffer is read by position). */
+  __HAL_DMA_DISABLE_IT(&hdma_adc1, DMA_IT_HT | DMA_IT_TC);
+
+  /* TIM6 update -> TRGO -> ADC conversion of both channels. */
+  TIM6->CR1 = 0;
+  TIM6->PSC = 0;
+  TIM6->ARR = ADC_TIM_PERIOD - 1U;
+  TIM6->CR2 = TIM_CR2_MMS_1;           /* MMS = 010: update event as TRGO */
+  TIM6->EGR = TIM_EGR_UG;
+  TIM6->CR1 = TIM_CR1_CEN;
+  return HAL_OK;
+}
+#endif
+
 /* Start full-duplex audio on SAI1 DMA: Block A receives slots 0 and 1 (the mics),
  * Block B sends slots 0 and 1 (the speakers). The synchronous slave (B) starts before
  * the master (A), so the first word of each buffer is TDM slot 0. */
@@ -430,8 +643,7 @@ static HAL_StatusTypeDef Audio_Start(void)
   /* Above the UART (14) so audio is never held up by it. */
   HAL_NVIC_SetPriority(GPDMA1_Channel1_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(GPDMA1_Channel1_IRQn);
-  HAL_NVIC_SetPriority(GPDMA1_Channel2_IRQn, 5, 0);
-  HAL_NVIC_EnableIRQ(GPDMA1_Channel2_IRQn);
+  /* No interrupt for the speaker DMA (channel 2): see GPDMA1_Channel1_IRQHandler. */
 
   /* Block A was running only to supply MCLK during codec setup. */
   Audio_StopSai();
@@ -443,10 +655,10 @@ static HAL_StatusTypeDef Audio_Start(void)
   return HAL_OK;
 }
 
-/* Process one 1 ms block: rx holds AUDIO_BLOCK_FRAMES frames of mic samples (slot 0,
+/* Process one block: rx holds AUDIO_BLOCK_FRAMES frames of mic samples (slot 0,
  * slot 1), tx receives the matching speaker samples. Runs in the DMA interrupt. While
  * this block of rx was being received, the DMA was playing the other half of tx, so
- * this tx half is played about 1 ms from now. */
+ * this tx half is played one block from now. */
 /* Start playing the last recording (called from the audio interrupt). */
 static void Audio_StartPlayback(void)
 {
@@ -461,16 +673,85 @@ static void Audio_StartPlayback(void)
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_SET);
 }
 
+#if MIC_SOURCE_ADC
+/* Frame index the ADC DMA will write next (the frames before it are complete). */
+static uint32_t Adc_WriteFrame(void)
+{
+  uint32_t left = GPDMA1_Channel3->CBR1 & DMA_CBR1_BNDT;
+  uint32_t words = (uint32_t)(sizeof(adc_buf) - left) / 4U;
+  return (words / 2U) % ADC_BUF_FRAMES;
+}
+
+/* Point frames[] at the next AUDIO_BLOCK_FRAMES ADC frames ({mic 1, mic 2} each). The
+ * read position follows the DMA write position at about ADC_LAG_TARGET frames: a small
+ * drift is corrected by repeating or skipping one frame, a big one by jumping back. */
+static void Adc_ReadBlock(const uint32_t *frames[AUDIO_BLOCK_FRAMES])
+{
+  uint32_t wr = Adc_WriteFrame();
+  uint32_t lag = (wr + ADC_BUF_FRAMES - adc_rd) % ADC_BUF_FRAMES;
+  if (!adc_synced || lag < AUDIO_BLOCK_FRAMES || lag > ADC_LAG_MAX + 16U)
+  {
+    adc_rd = (wr + ADC_BUF_FRAMES - ADC_LAG_TARGET) % ADC_BUF_FRAMES;
+    if (adc_synced)
+    {
+      adc_resyncs++;
+    }
+    adc_synced = 1;
+  }
+  else if (lag < ADC_LAG_MIN)
+  {
+    adc_rd = (adc_rd + ADC_BUF_FRAMES - 1U) % ADC_BUF_FRAMES;   /* repeat a frame */
+    adc_slips++;
+  }
+  else if (lag > ADC_LAG_MAX)
+  {
+    adc_rd = (adc_rd + 1U) % ADC_BUF_FRAMES;                    /* skip a frame */
+    adc_slips++;
+  }
+  adc_lag = (wr + ADC_BUF_FRAMES - adc_rd) % ADC_BUF_FRAMES;
+  for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
+  {
+    frames[f] = &adc_buf[2U * ((adc_rd + f) % ADC_BUF_FRAMES)];
+  }
+  adc_rd = (adc_rd + AUDIO_BLOCK_FRAMES) % ADC_BUF_FRAMES;
+}
+#endif
+
+/* Optimized even in Debug builds: with ANC on, this interrupt uses most of each block,
+ * and unoptimized it leaves too little time for the main loop (FFT / UART stream). */
+__attribute__((optimize("O2")))
 static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
 {
   uint32_t t_start = DWT->CYCCNT;
 
+#if MIC_SOURCE_ADC
+  const uint32_t *adc_frames[AUDIO_BLOCK_FRAMES];
+  Adc_ReadBlock(adc_frames);
+#endif
+
   for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
   {
     int32_t mic[2];
+    int32_t codec_in[2];
     for (uint32_t ch = 0; ch < 2; ch++)
     {
-      mic[ch] = Audio_FromSai24(rx[2 * f + ch]);
+      /* The codec's inputs, used directly when MIC_SOURCE_ADC = 0 and for comparison. */
+      codec_in[ch] = Audio_FromSai24(rx[2 * f + ch]);
+      if (stream_mode == 3)
+      {
+        Audio_MeterAdd(&codec_meter[ch], codec_in[ch]);
+        int32_t cdev = codec_in[ch] - codec_meter[ch].dc;
+        uint32_t cmag = (cdev < 0) ? (uint32_t)(-(int64_t)cdev) : (uint32_t)cdev;
+        if (cmag > stream_peak[2U + ch])
+        {
+          stream_peak[2U + ch] = cmag;
+        }
+      }
+#if MIC_SOURCE_ADC
+      mic[ch] = Audio_FromAdc14(&adc_in[ch], adc_frames[f][ch]);
+#else
+      mic[ch] = codec_in[ch];
+#endif
       Audio_MeterAdd((Audio_Meter *)&mic_meter[ch], mic[ch]);
       int32_t dev = mic[ch] - mic_meter[ch].dc;
       uint32_t mag = (dev < 0) ? (uint32_t)(-(int64_t)dev) : (uint32_t)dev;
@@ -480,18 +761,30 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       }
     }
 
-    uint8_t b1_raw = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET);
+    /* Buttons read straight from the input registers (HAL calls cost more, every frame). */
+    uint32_t gpioc_in = GPIOC->IDR;
+    uint8_t b1_raw = (gpioc_in & GPIO_PIN_13) != 0U;
+    /* B1 toggles the tone (mode 3) or ANC (mode 4, after calibration); in the other
+     * modes it starts a recording. */
     uint8_t tone_mode = (audio_mode == 3) && (app_state == APP_IDLE);
-    if (Audio_ButtonPressed(&tone_button, tone_mode && b1_raw))
+    uint8_t anc_mode = (audio_mode == 4) && (app_state == APP_IDLE);
+    if (Audio_ButtonPressed(&tone_button, (tone_mode || anc_mode) && b1_raw))
     {
-      tone_enabled = !tone_enabled;
+      if (tone_mode)
+      {
+        tone_enabled = !tone_enabled;
+      }
+      else if (anc.phase != ANC_CALIBRATE)
+      {
+        anc.enabled = !anc.enabled;
+      }
     }
     if (tone_mode)
     {
       HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, tone_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
-    uint8_t rec_raw = (HAL_GPIO_ReadPin(REC_BTN_PORT, REC_BTN_PIN) == GPIO_PIN_RESET)
-                      || (!tone_mode && b1_raw);
+    uint8_t rec_raw = ((REC_BTN_PORT->IDR & REC_BTN_PIN) == 0U)
+                      || (!tone_mode && !anc_mode && b1_raw);
     if (Audio_ButtonPressed(&rec_button, rec_raw))
     {
       Audio_RecStart(&recorder[0]);
@@ -501,7 +794,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       rec_frames = 0;
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
     }
-    if (Audio_ButtonPressed(&play_button, HAL_GPIO_ReadPin(PLAY_BTN_PORT, PLAY_BTN_PIN) == GPIO_PIN_RESET)
+    if (Audio_ButtonPressed(&play_button, (PLAY_BTN_PORT->IDR & PLAY_BTN_PIN) == 0U)
         && app_state != APP_RECORDING && recorder[0].len > 0)
     {
       Audio_StartPlayback();
@@ -578,6 +871,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       {
         /* Entering the demo: start again from calibration. */
         Anc_Init(&anc, 48000.0f, ANC_PROBE_LEVEL);
+        anc_meas_have_on = anc_meas_have_off = 0;
+        anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
         anc.continuous = ANC_CONTINUOUS;
         Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
       }
@@ -599,12 +894,73 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       {
         anc_win_max = dt;
       }
+      /* Live Watch measurement (see anc_reduction_db). */
+      if (anc.phase == ANC_CALIBRATE || anc_meas_enabled != anc.enabled)
+      {
+        /* Calibrating, or B1 pressed: start a fresh window. */
+        anc_meas_acc[0] = anc_meas_acc[1] = 0.0f;
+        anc_meas_out_acc = 0.0f;
+        anc_meas_clip0 = anc.clip_count;
+        anc_meas_n = 0;
+        anc_meas_enabled = anc.enabled;
+      }
+      else
+      {
+        for (uint32_t ch = 0; ch < 2; ch++)
+        {
+          float v = (float)(mic[ch] - mic_meter[ch].dc) * (1.0f / 8388608.0f);
+          anc_meas_acc[ch] += v * v;
+        }
+        anc_meas_out_acc += anti * anti;
+        if (++anc_meas_n == ANC_MEAS_FRAMES)
+        {
+          float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
+          anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
+          anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
+          float xf_ms = 2.0f * anc.xf_energy / (float)ANC_W_TAPS;
+          anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
+          anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
+          anc_meas_out_acc = 0.0f;
+          anc_meas_clip0 = anc.clip_count;
+          /* Mean square -> dBFS of a sine with the same power (peak = sqrt(2) * rms). */
+          float db[2];
+          for (uint32_t ch = 0; ch < 2; ch++)
+          {
+            float ms = 2.0f * anc_meas_acc[ch] / (float)ANC_MEAS_FRAMES;
+            db[ch] = (ms > 1e-14f) ? 10.0f * log10f(ms) : -140.0f;
+            anc_meas_acc[ch] = 0.0f;
+          }
+          anc_meas_n = 0;
+          anc_mic1_db = db[0];
+          anc_mic2_db = db[1];
+          if (anc.enabled && anc.cal_ok)
+          {
+            anc_mic2_on_db = db[1];
+            anc_rel_on_db = db[1] - db[0];
+            anc_meas_have_on = 1;
+          }
+          else
+          {
+            anc_mic2_off_db = db[1];
+            anc_rel_off_db = db[1] - db[0];
+            anc_meas_have_off = 1;
+          }
+          if (anc_meas_have_on && anc_meas_have_off)
+          {
+            anc_reduction_db = anc_mic2_off_db - anc_mic2_on_db;
+            anc_reduction_vs_ref_db = anc_rel_off_db - anc_rel_on_db;
+          }
+        }
+      }
+
       /* Speaker 1 = anti-noise, speaker 2 = noise source. The noise source must be
        * silent while the speaker 1 -> mic 2 path is learned. */
       out[0] = (int32_t)(anti * 8388607.0f);
       out[1] = (ANC_PLAY_NOISE && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
-      /* Blue LED: ANC actually running (not when calibration was judged untrustworthy). */
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, (anc.phase == ANC_ON && anc.cal_ok) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      /* Blue LED: ANC actually running (not when calibration was judged untrustworthy,
+       * or while paused with B1). */
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, (anc.phase == ANC_ON && anc.cal_ok && anc.enabled)
+                                             ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
     else if (audio_mode == 5)
     {
@@ -672,14 +1028,21 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (++stream_frames >= MIC_STREAM_FRAMES)
     {
       mic_report[0] = stream_peak[0];
-      mic_report_anc = (audio_mode == 4 && app_state == APP_IDLE) ? (uint8_t)anc.phase : 0xFFU;
+      mic_report_anc = (audio_mode == 4 && app_state == APP_IDLE)
+                         ? ((anc.phase == ANC_ON && !anc.enabled) ? (uint8_t)ANC_OFF : (uint8_t)anc.phase)
+                         : 0xFFU;
       mic_report[1] = stream_peak[1];
+      mic_report[2] = stream_peak[2];
+      mic_report[3] = stream_peak[3];
       mic_report_ready = 1;
-      stream_peak[0] = 0;
-      stream_peak[1] = 0;
+      for (uint32_t i = 0; i < 4U; i++)
+      {
+        stream_peak[i] = 0;
+      }
       stream_frames = 0;
     }
-    if (spec_collecting && Audio_SpectrumAdd(&spectrum, mic[spec_ch]))
+    int32_t spec_src = (spec_ch < 2U) ? mic[spec_ch] : codec_in[spec_ch - 2U];
+    if (spec_collecting && Audio_SpectrumAdd(&spectrum, spec_src))
     {
       spec_collecting = 0;
     }
@@ -693,25 +1056,13 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
   audio_frames += AUDIO_BLOCK_FRAMES;
   audio_blocks++;
   uint32_t cycles = DWT->CYCCNT - t_start;
+  if (cycles > AUDIO_BLOCK_FRAMES * 3333U)
+  {
+    audio_overruns++;
+  }
   if (cycles > audio_isr_max_cycles)
   {
     audio_isr_max_cycles = cycles;
-  }
-}
-
-void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *hsai)
-{
-  if (hsai == &hsai_BlockA1)
-  {
-    Audio_ProcessBlock(&audio_rx_buf[0], &audio_tx_buf[0]);
-  }
-}
-
-void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef *hsai)
-{
-  if (hsai == &hsai_BlockA1)
-  {
-    Audio_ProcessBlock(&audio_rx_buf[AUDIO_BUF_WORDS / 2U], &audio_tx_buf[AUDIO_BUF_WORDS / 2U]);
   }
 }
 
@@ -721,14 +1072,30 @@ void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *hsai)
   audio_sai_errors++;
 }
 
+/* Mic DMA (SAI1 block A receive): half transfer = first half of the buffer is full,
+ * transfer complete = second half. Handled directly instead of through
+ * HAL_DMA_IRQHandler, which costs a lot per call in Debug builds and runs 6000 times a
+ * second with small blocks. The speaker DMA (channel 2) needs no interrupt: it is kept
+ * in step by the same buffer halves. */
+__attribute__((optimize("O2")))
 void GPDMA1_Channel1_IRQHandler(void)
 {
-  HAL_DMA_IRQHandler(&hdma_sai1_a);
-}
-
-void GPDMA1_Channel2_IRQHandler(void)
-{
-  HAL_DMA_IRQHandler(&hdma_sai1_b);
+  uint32_t sr = GPDMA1_Channel1->CSR;
+  if (sr & (DMA_CSR_DTEF | DMA_CSR_ULEF | DMA_CSR_USEF))
+  {
+    GPDMA1_Channel1->CFCR = DMA_CFCR_DTEF | DMA_CFCR_ULEF | DMA_CFCR_USEF;
+    audio_sai_errors++;
+  }
+  if (sr & DMA_CSR_HTF)
+  {
+    GPDMA1_Channel1->CFCR = DMA_CFCR_HTF;
+    Audio_ProcessBlock(&audio_rx_buf[0], &audio_tx_buf[0]);
+  }
+  if (sr & DMA_CSR_TCF)
+  {
+    GPDMA1_Channel1->CFCR = DMA_CFCR_TCF;
+    Audio_ProcessBlock(&audio_rx_buf[AUDIO_BUF_WORDS / 2U], &audio_tx_buf[AUDIO_BUF_WORDS / 2U]);
+  }
 }
 /* USER CODE END 0 */
 
@@ -761,6 +1128,9 @@ int main(void)
   PeriphCommonClock_Config();
 
   /* USER CODE BEGIN SysInit */
+#if MIC_SOURCE_ADC
+  Audio_ClockForAdc();
+#endif
 
   /* USER CODE END SysInit */
 
@@ -837,8 +1207,14 @@ int main(void)
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
   }
 
+#if MIC_SOURCE_ADC
+  /* The mics on the STM32 ADC; started before the SAI so samples are waiting. If it
+   * fails, audio still runs (mics read 0) and adc_init_status shows it. */
+  adc_init_status = Adc_Start();
+#endif
+
   /* Start the spectrum stream's first collection, then audio. */
-  spec_collecting = (stream_mode == 2);
+  spec_collecting = (stream_mode == 2 || stream_mode == 3);
   if (Audio_Start() != HAL_OK)
   {
     Error_Handler();
@@ -986,9 +1362,11 @@ int main(void)
       uint8_t was_off = (anc.report_phase == ANC_OFF);
       int32_t lvl = (int32_t)lroundf((was_off ? anc.level_off_db : anc.level_on_db) * 10.0f);
       int32_t red = (int32_t)lroundf(anc.reduction_db * 10.0f);
+      /* Paused with B1: the level was measured with the anti-noise silent. */
+      uint8_t label_off = was_off || !anc.enabled;
       uint8_t msg[48];
       size_t n = 0;
-      if (was_off)
+      if (label_off)
       {
         memcpy(msg, "ANC,off,", 8);
         n = 8;
@@ -1004,7 +1382,7 @@ int main(void)
         lvl = -lvl;
       }
       n += uart_format_uint(&msg[n], (uint32_t)lvl);
-      if (!was_off && !anc.continuous)
+      if (!label_off && !anc.continuous)
       {
         /* Alternating mode: the reduction against the OFF period before it. */
         msg[n++] = ',';
@@ -1023,7 +1401,29 @@ int main(void)
       }
     }
 
-    if (mic_report_ready)
+    if (mic_report_ready && stream_mode == 3)
+    {
+      /* Kept until the UART is free (it is busy with a spectrum line most of the time),
+       * so levels and spectra take turns. */
+      if (!uart_tx_busy() && !(spec_quiet_uart && spec_collecting))
+      {
+        uint8_t msg[64];
+        size_t n = 3;
+        memcpy(msg, "LVL", 3);
+        for (uint32_t i = 0; i < 4U; i++)
+        {
+          msg[n++] = ',';
+          n += uart_format_uint(&msg[n], mic_report[i]);
+        }
+        msg[n++] = '\r';
+        msg[n++] = '\n';
+        if (uart_send(msg, n))
+        {
+          mic_report_ready = 0;
+        }
+      }
+    }
+    else if (mic_report_ready)
     {
       mic_report_ready = 0;
       if (stream_mode == 1)
@@ -1047,14 +1447,19 @@ int main(void)
       }
     }
 
-    if (stream_mode == 2 && !spec_collecting && spectrum.phase == 0U)
+    uint8_t spec_stream = (stream_mode == 2 || stream_mode == 3);
+    if (spec_stream && !spec_collecting && spectrum.phase == 0U)
     {
-      /* Stream just switched on: start collecting. */
-      Audio_SpectrumStart(&spectrum);
-      __DMB();
-      spec_collecting = 1;
+      /* Stream just switched on, or the last spectrum was sent: start collecting, once
+       * the UART is idle if spec_quiet_uart is set. */
+      if (!spec_quiet_uart || !uart_tx_busy())
+      {
+        Audio_SpectrumStart(&spectrum);
+        __DMB();
+        spec_collecting = 1;
+      }
     }
-    else if (stream_mode == 2 && !spec_collecting)
+    else if (spec_stream && !spec_collecting)
     {
       /* The interrupt has collected a full set of samples: run the FFT, format the
        * line, and send it once the UART is free. */
@@ -1077,10 +1482,8 @@ int main(void)
       if (!uart_tx_busy() && uart_send(spec_line, spec_len))
       {
         spec_len = 0;
-        spec_ch ^= 1U;
-        Audio_SpectrumStart(&spectrum);
-        __DMB();                 /* spectrum reset before the interrupt starts adding */
-        spec_collecting = 1;
+        spec_ch = (uint8_t)((spec_ch + 1U) % ((stream_mode == 3) ? 4U : 2U));
+        Audio_SpectrumStart(&spectrum);   /* phase 0: collection restarts above */
       }
     }
   }

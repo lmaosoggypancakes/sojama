@@ -53,6 +53,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # UART HAL driver (USART1 is set up in uart_comm.c, not in CubeMX)
     Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_uart.c
     Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_uart_ex.c
+    # ADC HAL driver (ADC1 for the mics is set up in main.c, not in CubeMX)
+    Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_adc.c
+    Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal_adc_ex.c
 )
 
 # Signal processing runs in the audio interrupt and is too slow unoptimized (-O0 is
@@ -71,6 +74,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
     HAL_UART_MODULE_ENABLED
+    HAL_ADC_MODULE_ENABLED
 )
 
 # Remove wrong libob.a library dependency when using cpp files

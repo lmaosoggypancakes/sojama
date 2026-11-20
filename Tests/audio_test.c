@@ -53,6 +53,29 @@ int main(void)
     CHECK(Audio_FromSai24(Audio_ToSai24(v)) == v);
   }
 
+  /* STM32 ADC input: 14-bit, DC removed. A sine around an off-centre bias comes out
+   * centred on 0 with the bias gone and the amplitude scaled by 1024. */
+  {
+    Audio_AdcIn adc;
+    memset(&adc, 0, sizeof adc);
+    CHECK(Audio_FromAdc14(&adc, 9000) == 0);          /* first sample seeds the DC */
+    int32_t lo = 0, hi = 0;
+    for (int i = 0; i < 48000 * 3; i++)
+    {
+      uint32_t raw = (uint32_t)(9000.0 + 4000.0 * sin(2.0 * M_PI * 1000.0 * i / 48000.0) + 0.5);
+      int32_t v = Audio_FromAdc14(&adc, raw);
+      if (i > 48000 * 2)
+      {
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+    CHECK(abs(hi - 4000 * 1024) < 30000);
+    CHECK(abs(lo + 4000 * 1024) < 30000);
+    CHECK(abs(hi + lo) < 20000);                      /* centred: DC removed */
+    printf("adc input: 1 kHz sine -> %ld..%ld (expected about +/-%d)\n", (long)lo, (long)hi, 4000 * 1024);
+  }
+
   /* Meter: DC offset of 1000 with a +/-4194304 (50%) square wave on top */
   Audio_Meter m;
   memset(&m, 0, sizeof m);

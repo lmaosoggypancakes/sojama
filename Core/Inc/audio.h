@@ -60,6 +60,17 @@ int32_t Audio_FromSai24(uint32_t word);
 /* Signed 24-bit sample -> 32-bit SAI transmit word. Out-of-range values are clipped. */
 uint32_t Audio_ToSai24(int32_t sample);
 
+/* STM32 ADC input (14-bit, mic biased at mid-supply) -> signed 24-bit sample with
+ * the DC removed, like the codec's ADC high-pass did. */
+typedef struct
+{
+  float   dc;        /* running DC estimate, 24-bit units */
+  uint8_t started;   /* 0 until the first sample, which seeds dc (no start-up thump) */
+} Audio_AdcIn;
+
+/* raw = ADC data register value, 0..16383. Full ADC range maps to full scale. */
+int32_t Audio_FromAdc14(Audio_AdcIn *in, uint32_t raw);
+
 void Audio_MeterAdd(Audio_Meter *m, int32_t sample);
 
 /* Next 24-bit output sample of the clip, raising its rate by c->ratio with linear

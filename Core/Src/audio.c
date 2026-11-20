@@ -30,6 +30,22 @@ uint32_t Audio_ToSai24(int32_t sample)
   return (uint32_t)sample & 0x00FFFFFFU;
 }
 
+/* DC blocker: one-pole high-pass at 48 kHz / (2 pi 4096) ~ 1.9 Hz. */
+#define ADC_DC_SHIFT (1.0f / 4096.0f)
+
+int32_t Audio_FromAdc14(Audio_AdcIn *in, uint32_t raw)
+{
+  float x = (float)(((int32_t)(raw & 0x3FFFU) - 8192) * 1024);
+  if (!in->started)
+  {
+    in->dc = x;
+    in->started = 1;
+  }
+  in->dc += (x - in->dc) * ADC_DC_SHIFT;
+  float y = x - in->dc;
+  return (int32_t)(y >= 0.0f ? y + 0.5f : y - 0.5f);
+}
+
 void Audio_MeterAdd(Audio_Meter *m, int32_t sample)
 {
   int32_t dev = sample - m->dc;
