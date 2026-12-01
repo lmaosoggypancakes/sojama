@@ -26,6 +26,7 @@
 #include "audio.h"
 #include "anc.h"
 #include "uart_comm.h"
+#include "codec_test.h"
 #include <math.h>
 #include <string.h>
 
@@ -1140,6 +1141,10 @@ int main(void)
   MX_SAI1_Init();
   MX_ICACHE_Init();
   /* USER CODE BEGIN 2 */
+  /* PCB bring-up: STM32 <-> codec test. Never returns, so nothing below runs.
+   * COMMENT OUT THE NEXT LINE to get the normal firmware back. */
+  CodecTest_Run(&hsai_BlockA1, &hsai_BlockB1, &codec_cfg);
+
   /* The STM32 generates the codec's MCLK, so run SAI1 before touching it. */
   __HAL_SAI_ENABLE(&hsai_BlockA1);
 
@@ -1581,7 +1586,9 @@ static void SystemPower_Config(void)
   /*
    * Switch to SMPS regulator instead of LDO
    */
-  if (HAL_PWREx_ConfigSupply(PWR_SMPS_SUPPLY) != HAL_OK)
+  /* PCB bring-up: the SMPS switch times out on the new PCB, so stay on the LDO. */
+  // if (HAL_PWREx_ConfigSupply(PWR_SMPS_SUPPLY) != HAL_OK)
+  if (HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY) != HAL_OK)
   {
     Error_Handler();
   }
