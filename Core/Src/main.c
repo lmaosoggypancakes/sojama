@@ -55,10 +55,12 @@ SAI_HandleTypeDef hsai_BlockA1;
 SAI_HandleTypeDef hsai_BlockB1;
 
 /* USER CODE BEGIN PV */
-ADAU1372_HandleTypeDef codec = { .hi2c = &hi2c2, .addr = ADAU1372_I2C_ADDR_BASE };
+I2C_HandleTypeDef hi2c1;   /* PCB: the codec is on I2C1 (PB8 SCL, PB9 SDA) */
+ADAU1372_HandleTypeDef codec = { .hi2c = &hi2c1, .addr = ADAU1372_I2C_ADDR_BASE };
 
 /* Matches SAI1: 48 kHz, 4 x 32-bit TDM slots, STM32 drives BCLK and a
- * 1-bit frame sync pulse, MCLK from SAI1_MCLK_A (PE2). */
+ * 1-bit frame sync pulse. The codec's MCLK is the PCB's 12.288 MHz oscillator, which
+ * also feeds PH0 (HSE). */
 static const ADAU1372_ConfigTypeDef codec_cfg = {
   .mclk_hz      = 12288000,
   .sample_rate  = 48000,
@@ -76,7 +78,7 @@ static const ADAU1372_ConfigTypeDef codec_cfg = {
  * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL),
  * 4 = ANC demo (see below), 5 = speaker identification test (see below),
  * 6 = speaker 1 crosstalk test (see below). */
-volatile uint8_t audio_mode = 4;
+volatile uint8_t audio_mode = 0;
 #define TONE_HZ    200.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
@@ -90,7 +92,7 @@ static Audio_Tone tone;
  * then 3 s of quiet white noise on speaker 1 to learn the speaker 1 -> mic 2 path. The
  * result is sent as "ANC,cal,<snr>,<ok>": if mic 2 hears speaker 1 too poorly over its
  * own background (anc.cal_snr_db below -10 dB), the path model is not trusted and ANC
- * stays off (ok = 0) rather than making things worse. Then ANC stays on (blue LED, LD2)
+ * stays off (ok = 0) rather than making things worse. Then ANC stays on (blue LED)
  * and mic 2's level is sent every 3 s as "ANC,on,<level>" in tenths of a dB.
  * Set ANC_CONTINUOUS to 0 to alternate 3 s off / 3 s on instead, which also reports
  * "ANC,off,<level>" and "ANC,on,<level>,<reduction>" (anc.reduction_db). */
@@ -119,15 +121,15 @@ static uint8_t anc_last_mode = 0xFF;
 
 /* "Is it cancelling?" for Live Watch (ANC demo, after calibration). Both mics' levels
  * are measured every 0.5 s (dBFS, sine-equivalent; the whole signal, so play a noise
- * louder than the room). Each measurement is filed under ANC on or paused (B1), and
- * a window in which B1 was pressed is thrown away.
+ * louder than the room). Each measurement is filed under ANC on or paused (mode button), and
+ * a window in which it was pressed is thrown away.
  *   anc_mic1_db, anc_mic2_db       latest levels (reference mic, error mic)
  *   anc_mic2_on_db / _off_db       latest error mic level with ANC on / paused
  *   anc_reduction_db               _off - _on: how much quieter mic 2 is with ANC (> 0 =
  *                                  cancelling, < 0 = making it louder)
  *   anc_reduction_vs_ref_db        the same, measured relative to mic 1, so it is not
  *                                  fooled by the noise source getting louder or quieter
- * Toggle B1 a few times, waiting ~3 s each, and watch the reduction.
+ * Toggle it a few times, waiting ~3 s each, and watch the reduction.
  * Why it might not cancel (same 0.5 s windows):
  *   anc_out_db       anti-noise level on speaker 1 (the limit, anc.max_out = 0.25, is
  *                    -12 dBFS): near -12 = speaker 1 is as loud as allowed
@@ -218,6 +220,9 @@ static DMA_QListTypeDef dma_queue_sai1_b;
  *     through the ADAU1372 over SAI, which also sets the block timing.
  * 0 = the ADAU1372's ADC (AIN0 / AIN1) over SAI, as before. */
 #define MIC_SOURCE_ADC 0
+#if MIC_SOURCE_ADC
+#error "Not ported to the PCB: needs PA2/PA3 wired to the mics, and retunes PLL2 from HSI"
+#endif
 /* TIM6 runs at 160 MHz / 3333 = 48004.8 Hz. PLL2 is retuned (Audio_ClockForAdc) so
  * the SAI frame rate matches it to 0.3 ppm, so the ADC and SAI only drift apart by about
  * one sample every 70 s; Adc_ReadBlock() absorbs that by repeating or skipping one. */
@@ -283,18 +288,24 @@ static uint8_t spec_line[UART_TX_BUF_SIZE];
 static size_t spec_len;
 static Audio_Clip clip = { audio_clip, AUDIO_CLIP_LEN, 0, 0, 2 };
 
-/* Record / play back both mics. Record: button from PC8 to GND, or the B1 user button
- * (PC13, high when pressed). Playback starts automatically when the 10 s recording ends;
- * it can also be replayed with a button from PC9 to GND. PC8/PC9 use internal pull-ups. Red LD3 (PG2) flashes while
- * recording, green LD1 (PC7) is on during playback. Stored at 16 kHz (1/3 of 48 kHz)
+/* Record / play back both mics. Record: the mode button (PC1), except in modes 3 and 4
+ * where it toggles the tone / ANC. Playback starts automatically when the 10 s recording
+ * ends. Red (PC2) flashes while recording, green (PC3) is on during playback. Stored at 16 kHz (1/3 of 48 kHz)
  * so 10 s of both mics fits in RAM. */
 #define REC_SECONDS     10U
 #define REC_RATIO       3U
 #define REC_LEN         (REC_SECONDS * 48000U / REC_RATIO)
-#define REC_BTN_PORT    GPIOC
-#define REC_BTN_PIN     GPIO_PIN_8
-#define PLAY_BTN_PORT   GPIOC
-#define PLAY_BTN_PIN    GPIO_PIN_9
+/* PCB pins. LEDs light when high. */
+#define LED_PORT        GPIOC
+#define LED_RED_PIN     GPIO_PIN_2
+#define LED_GREEN_PIN   GPIO_PIN_3
+#define LED_YELLOW_PIN  GPIO_PIN_6   /* unused so far */
+#define LED_BLUE_PIN    GPIO_PIN_7
+#define MODE_BTN_PORT   GPIOC
+#define MODE_BTN_PIN    GPIO_PIN_1
+#define POWER_BTN_PORT  GPIOA
+#define POWER_BTN_PIN   GPIO_PIN_0   /* input, unused so far */
+static uint32_t mode_btn_idle;       /* level of the mode button at start-up (not pressed) */
 #define LED_FLASH_FRAMES 6000U   /* 125 ms at 48 kHz */
 typedef enum { APP_IDLE, APP_RECORDING, APP_PLAYING } App_State;
 volatile App_State app_state = APP_IDLE;
@@ -306,13 +317,13 @@ static Audio_Recorder recorder[2] = {
 static Audio_Clip rec_clip[2];
 /* Normal recording (0): mic 1 -> speaker 1 (left, HPOUTL), mic 2 -> speaker 2
  * (right, HPOUTR), 10 s each. Test mode (1): one track, mic 1 for the first half and
- * mic 2 for the second, played on both speakers; red LD3 flashes during the mic 1
- * half, blue LD2 (PB7) during the mic 2 half. */
+ * mic 2 for the second, played on both speakers; red flashes during the mic 1
+ * half, blue (PC7) during the mic 2 half. */
 volatile uint8_t rec_split_test = 0;
 #define REC_SPLIT_FRAMES (REC_SECONDS * 48000U / 2U)
-static Audio_Button rec_button, play_button;
-/* Tone mode (audio_mode = 3): the B1 user button (PC13) turns the tone on and off
- * instead of starting a recording. Blue LD2 (PB7) is on while the tone plays. */
+static Audio_Button rec_button;
+/* Tone mode (audio_mode = 3): the mode button (PC1) turns the tone on and off
+ * instead of starting a recording. Blue (PC7) is on while the tone plays. */
 static Audio_Button tone_button;
 volatile uint8_t tone_enabled = 1;
 /* Record / playback state, used only by the audio interrupt. */
@@ -436,6 +447,75 @@ __attribute__((unused)) static void I2C_ConnectionTest(void)
     HAL_GPIO_TogglePin(led_port, led_pin);
     HAL_Delay(period);
   }
+}
+
+/* PCB clock: the 12.288 MHz oscillator on PH0 also feeds the codec's MCLKIN, so run the
+ * SAI from it and the two stay in step. PLL2 = 12.288 x 40 / 5 = 98.304 MHz, the same as
+ * PeriphCommonClock_Config() makes from HSI. Call while PLL2 is still on HSI. */
+static HAL_StatusTypeDef Board_AudioClock(void)
+{
+  static const uint32_t modes[] = { RCC_HSE_BYPASS_DIGITAL, RCC_HSE_BYPASS, RCC_HSE_ON };
+  RCC_OscInitTypeDef osc = {0};
+  RCC_PeriphCLKInitTypeDef clk = {0};
+  HAL_StatusTypeDef st = HAL_ERROR;
+
+  osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  osc.PLL.PLLState = RCC_PLL_NONE;
+  /* Logic-level clock, low-swing clock, crystal: whichever starts, as in codec_test.c. */
+  for (uint32_t i = 0; i < 3U && st != HAL_OK; i++)
+  {
+    osc.HSEState = RCC_HSE_OFF;
+    (void)HAL_RCC_OscConfig(&osc);
+    osc.HSEState = modes[i];
+    st = HAL_RCC_OscConfig(&osc);
+  }
+  if (st != HAL_OK)
+  {
+    return st;
+  }
+  clk.PeriphClockSelection = RCC_PERIPHCLK_SAI1;
+  clk.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLL2;
+  clk.PLL2.PLL2Source = RCC_PLLSOURCE_HSE;
+  clk.PLL2.PLL2M = 1;
+  clk.PLL2.PLL2N = 40;
+  clk.PLL2.PLL2P = 5;
+  clk.PLL2.PLL2Q = 2;
+  clk.PLL2.PLL2R = 2;
+  clk.PLL2.PLL2RGE = RCC_PLLVCIRANGE_1;
+  clk.PLL2.PLL2FRACN = 0;
+  clk.PLL2.PLL2ClockOut = RCC_PLL2_DIVP;
+  return HAL_RCCEx_PeriphCLKConfig(&clk);
+}
+
+/* PCB control port: I2C1 on PB8 (SCL) / PB9 (SDA), same timing as MX_I2C2_Init(). */
+static HAL_StatusTypeDef Board_I2C1_Init(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  RCC_PeriphCLKInitTypeDef clk = {0};
+
+  clk.PeriphClockSelection = RCC_PERIPHCLK_I2C1;
+  clk.I2c1ClockSelection = RCC_I2C1CLKSOURCE_PCLK1;
+  if (HAL_RCCEx_PeriphCLKConfig(&clk) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_I2C1_CLK_ENABLE();
+  gpio.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+  gpio.Mode = GPIO_MODE_AF_OD;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  gpio.Alternate = GPIO_AF4_I2C1;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x5060689D;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  return HAL_I2C_Init(&hi2c1);
 }
 
 /* Stop both SAI1 blocks at the end of the current frame and empty their FIFOs. */
@@ -646,7 +726,6 @@ static HAL_StatusTypeDef Audio_Start(void)
   HAL_NVIC_EnableIRQ(GPDMA1_Channel1_IRQn);
   /* No interrupt for the speaker DMA (channel 2): see GPDMA1_Channel1_IRQHandler. */
 
-  /* Block A was running only to supply MCLK during codec setup. */
   Audio_StopSai();
   if (HAL_SAI_Transmit_DMA(&hsai_BlockB1, (uint8_t *)audio_tx_buf, AUDIO_BUF_WORDS) != HAL_OK
       || HAL_SAI_Receive_DMA(&hsai_BlockA1, (uint8_t *)audio_rx_buf, AUDIO_BUF_WORDS) != HAL_OK)
@@ -671,7 +750,7 @@ static void Audio_StartPlayback(void)
   }
   play_left = recorder[0].len * REC_RATIO;
   app_state = APP_PLAYING;
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_SET);
 }
 
 #if MIC_SOURCE_ADC
@@ -763,13 +842,12 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
 
     /* Buttons read straight from the input registers (HAL calls cost more, every frame). */
-    uint32_t gpioc_in = GPIOC->IDR;
-    uint8_t b1_raw = (gpioc_in & GPIO_PIN_13) != 0U;
-    /* B1 toggles the tone (mode 3) or ANC (mode 4, after calibration); in the other
+    uint8_t mode_raw = (MODE_BTN_PORT->IDR & MODE_BTN_PIN) != mode_btn_idle;
+    /* The mode button toggles the tone (mode 3) or ANC (mode 4, after calibration); in the other
      * modes it starts a recording. */
     uint8_t tone_mode = (audio_mode == 3) && (app_state == APP_IDLE);
     uint8_t anc_mode = (audio_mode == 4) && (app_state == APP_IDLE);
-    if (Audio_ButtonPressed(&tone_button, (tone_mode || anc_mode) && b1_raw))
+    if (Audio_ButtonPressed(&tone_button, (tone_mode || anc_mode) && mode_raw))
     {
       if (tone_mode)
       {
@@ -782,10 +860,9 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
     if (tone_mode)
     {
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, tone_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, tone_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
-    uint8_t rec_raw = ((REC_BTN_PORT->IDR & REC_BTN_PIN) == 0U)
-                      || (!tone_mode && !anc_mode && b1_raw);
+    uint8_t rec_raw = !tone_mode && !anc_mode && mode_raw;
     if (Audio_ButtonPressed(&rec_button, rec_raw))
     {
       Audio_RecStart(&recorder[0]);
@@ -793,21 +870,15 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       app_state = APP_RECORDING;
       led_count = 0;
       rec_frames = 0;
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
     }
-    if (Audio_ButtonPressed(&play_button, (PLAY_BTN_PORT->IDR & PLAY_BTN_PIN) == 0U)
-        && app_state != APP_RECORDING && recorder[0].len > 0)
-    {
-      Audio_StartPlayback();
-    }
-
     int32_t out[2] = { 0, 0 };
     if (app_state == APP_RECORDING)
     {
       uint8_t second_half = (rec_split_test && rec_frames >= REC_SPLIT_FRAMES) ? 1U : 0U;
       if (rec_frames == REC_SPLIT_FRAMES && rec_split_test)
       {
-        HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
         led_count = 0;
       }
       rec_frames++;
@@ -816,11 +887,11 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         led_count = 0;
         if (second_half)
         {
-          HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_7);
+          HAL_GPIO_TogglePin(LED_PORT, LED_BLUE_PIN);
         }
         else
         {
-          HAL_GPIO_TogglePin(GPIOG, GPIO_PIN_2);
+          HAL_GPIO_TogglePin(LED_PORT, LED_RED_PIN);
         }
       }
       uint8_t full;
@@ -836,8 +907,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       if (full)
       {
         /* Recording done: play it back straight away. */
-        HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, GPIO_PIN_RESET);
         Audio_StartPlayback();
       }
     }
@@ -848,7 +919,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       if (--play_left == 0U)
       {
         app_state = APP_IDLE;
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
       }
     }
     else if (audio_mode == 0)
@@ -898,7 +969,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       /* Live Watch measurement (see anc_reduction_db). */
       if (anc.phase == ANC_CALIBRATE || anc_meas_enabled != anc.enabled)
       {
-        /* Calibrating, or B1 pressed: start a fresh window. */
+        /* Calibrating, or mode button pressed: start a fresh window. */
         anc_meas_acc[0] = anc_meas_acc[1] = 0.0f;
         anc_meas_out_acc = 0.0f;
         anc_meas_clip0 = anc.clip_count;
@@ -959,8 +1030,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       out[0] = (int32_t)(anti * 8388607.0f);
       out[1] = (ANC_PLAY_NOISE && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
       /* Blue LED: ANC actually running (not when calibration was judged untrustworthy,
-       * or while paused with B1). */
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, (anc.phase == ANC_ON && anc.cal_ok && anc.enabled)
+       * or while paused with the mode button). */
+      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, (anc.phase == ANC_ON && anc.cal_ok && anc.enabled)
                                              ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
     else if (audio_mode == 5)
@@ -974,8 +1045,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       uint32_t which = (spk_frames < SPK_ID_FRAMES) ? 0U : 1U;
       if (spk_frames == 0U || spk_frames == SPK_ID_FRAMES)
       {
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, which == 0U ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, which == 1U ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, which == 0U ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, which == 1U ? GPIO_PIN_SET : GPIO_PIN_RESET);
         spk_report = (uint8_t)(which + 1U);
       }
       out[which] = Audio_ToneNext(&spk_tone[which]);
@@ -1018,8 +1089,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (anc_last_mode == 5 && mode_now != 5)
     {
       /* Leaving the speaker test: its LEDs off. */
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, GPIO_PIN_RESET);
     }
     anc_last_mode = mode_now;
     tx[2 * f] = Audio_ToSai24(out[0]);
@@ -1132,28 +1203,36 @@ int main(void)
 #if MIC_SOURCE_ADC
   Audio_ClockForAdc();
 #endif
+  if (Board_AudioClock() != HAL_OK)
+  {
+    Error_Handler();   /* no 12.288 MHz clock on PH0 */
+  }
 
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_I2C2_Init();
+  // MX_I2C2_Init();   /* Nucleo (PF0/PF1); the PCB uses Board_I2C1_Init() below */
   MX_SAI1_Init();
   MX_ICACHE_Init();
   /* USER CODE BEGIN 2 */
   /* PCB bring-up: STM32 <-> codec test. Never returns, so nothing below runs.
-   * COMMENT OUT THE NEXT LINE to get the normal firmware back. */
-  CodecTest_Run(&hsai_BlockA1, &hsai_BlockB1, &codec_cfg);
+   * UNCOMMENT THE NEXT LINE to run the test instead of the normal firmware. */
+  // CodecTest_Run(&hsai_BlockA1, &hsai_BlockB1, &codec_cfg);
 
-  /* The STM32 generates the codec's MCLK, so run SAI1 before touching it. */
-  __HAL_SAI_ENABLE(&hsai_BlockA1);
+  (void)MX_I2C2_Init;                     /* Nucleo only */
+  HAL_GPIO_DeInit(GPIOE, GPIO_PIN_2);     /* MCLK output, not used on the PCB */
+  if (Board_I2C1_Init() != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* Bus scan: results in i2c_found_addrs / i2c_found_count / adau1372_addr. */
   i2c_found_count = 0;
   adau1372_addr = 0;
   for (uint8_t addr = 0x08; addr < 0x78; addr++)
   {
-    if (HAL_I2C_IsDeviceReady(&hi2c2, addr << 1, 2, 10) == HAL_OK)
+    if (HAL_I2C_IsDeviceReady(&hi2c1, addr << 1, 2, 10) == HAL_OK)
     {
       i2c_found_addrs[i2c_found_count++] = addr;
       if (addr >= ADAU1372_ADDR_FIRST && addr <= ADAU1372_ADDR_LAST && adau1372_addr == 0)
@@ -1189,27 +1268,38 @@ int main(void)
   /* Buttons and LEDs. */
   {
     GPIO_InitTypeDef gpio = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
-    __HAL_RCC_GPIOG_CLK_ENABLE();
     gpio.Mode = GPIO_MODE_INPUT;
     gpio.Pull = GPIO_NOPULL;
-    gpio.Pin = GPIO_PIN_13;
-    HAL_GPIO_Init(GPIOC, &gpio);
+    gpio.Pin = POWER_BTN_PIN;
+    HAL_GPIO_Init(POWER_BTN_PORT, &gpio);
+    /* Mode button: works with either polarity, as "different from start-up". If nothing
+     * on the board holds the pin (it follows the internal pull-down, then the pull-up),
+     * the pull-up stays on and the button must connect to GND. */
+    gpio.Pin = MODE_BTN_PIN;
+    gpio.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(MODE_BTN_PORT, &gpio);
+    HAL_Delay(2);
+    uint32_t with_down = MODE_BTN_PORT->IDR & MODE_BTN_PIN;
     gpio.Pull = GPIO_PULLUP;
-    gpio.Pin = REC_BTN_PIN | PLAY_BTN_PIN;
-    HAL_GPIO_Init(GPIOC, &gpio);
+    HAL_GPIO_Init(MODE_BTN_PORT, &gpio);
+    HAL_Delay(2);
+    uint32_t with_up = MODE_BTN_PORT->IDR & MODE_BTN_PIN;
+    if (with_down == with_up)
+    {
+      gpio.Pull = GPIO_NOPULL;
+      HAL_GPIO_Init(MODE_BTN_PORT, &gpio);
+    }
+    mode_btn_idle = with_up;
+
+    HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN | LED_GREEN_PIN | LED_YELLOW_PIN | LED_BLUE_PIN,
+                      GPIO_PIN_RESET);
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    gpio.Pin = GPIO_PIN_2;
-    HAL_GPIO_Init(GPIOG, &gpio);
-    gpio.Pin = GPIO_PIN_7;
-    HAL_GPIO_Init(GPIOC, &gpio);
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    HAL_GPIO_Init(GPIOB, &gpio);
-    HAL_GPIO_WritePin(GPIOG, GPIO_PIN_2, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+    gpio.Pin = LED_RED_PIN | LED_GREEN_PIN | LED_YELLOW_PIN | LED_BLUE_PIN;
+    HAL_GPIO_Init(LED_PORT, &gpio);
   }
 
 #if MIC_SOURCE_ADC
@@ -1367,7 +1457,7 @@ int main(void)
       uint8_t was_off = (anc.report_phase == ANC_OFF);
       int32_t lvl = (int32_t)lroundf((was_off ? anc.level_off_db : anc.level_on_db) * 10.0f);
       int32_t red = (int32_t)lroundf(anc.reduction_db * 10.0f);
-      /* Paused with B1: the level was measured with the anti-noise silent. */
+      /* Paused with the mode button: the level was measured with the anti-noise silent. */
       uint8_t label_off = was_off || !anc.enabled;
       uint8_t msg[48];
       size_t n = 0;
