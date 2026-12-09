@@ -78,8 +78,8 @@ static const ADAU1372_ConfigTypeDef codec_cfg = {
  * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL),
  * 4 = ANC demo (see below), 5 = speaker identification test (see below),
  * 6 = speaker 1 crosstalk test (see below). */
-volatile uint8_t audio_mode = 0;
-#define TONE_HZ    200.0f
+volatile uint8_t audio_mode = 4;
+#define TONE_HZ    1000.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
 static Audio_Tone tone;
 
@@ -103,6 +103,22 @@ static Audio_Tone tone;
 #define ANC_HZ          500.0f
 #define ANC_NOISE_LEVEL 0.25f    /* -12 dBFS */
 #define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
+/* ANC frequency limit (from esp_anc): the reference is low-passed at this frequency, so
+ * the anti-noise only works below it (-3 dB at the cutoff, -12 dB per octave above).
+ * ANC cancels low frequencies well; higher up the speaker -> mic model is weakest and the
+ * quiet zone is only a few cm, so there the anti-noise mostly adds sound. 0 = no limit.
+ * Changeable from Live Watch while ANC runs. */
+#define ANC_LP_HZ 400U
+volatile uint32_t anc_lp_hz = ANC_LP_HZ;
+/* Where the anti-noise (and the calibration white noise) plays: 0 = left (HPOUTL),
+ * 1 = right (HPOUTR), 2 = both. Change it only before calibration (set audio_mode to
+ * something else and back to 4 to recalibrate). The ANC_PLAY_NOISE tone uses the
+ * other side, so it is off with 2. */
+volatile uint8_t anc_speaker = 1;
+/* Widest tap spacing of the dilated ANC filter (1..ANC_W_STRIDE_MAX); the spacing in
+ * use also depends on anc_lp_hz (see anc.h). 1 = the original 64 adjacent taps. */
+volatile uint32_t anc_dil = ANC_W_STRIDE_MAX;
+static uint32_t anc_lp_applied = UINT32_MAX;
 Anc anc;
 /* Anc_Process() execution time, from the DWT cycle counter (160 cycles = 1 us; one
  * frame is 3333 cycles, a block of AUDIO_BLOCK_FRAMES 26667). All-time maxima per ANC phase, plus a
@@ -180,9 +196,10 @@ volatile float xtalk_gain_db[2];
 static volatile uint8_t xtalk_report;    /* set when a period's levels are ready */
 static uint8_t xtalk_report_on;
 /* Mic levels, updated every 100 ms: [0] = mic 1, [1] = mic 2 (PA3 / PA2 on the STM32
- * ADC, or AIN0 / AIN1 on the codec; see MIC_SOURCE_ADC).
- * Watch mic_meter[n].peak_pct while talking. */
-volatile Audio_Meter mic_meter[2];
+ * ADC, or AIN0 / AIN1 on the codec; see MIC_SOURCE_ADC), [2] = codec AIN2, [3] = codec
+ * AIN3 (metered only; nothing else uses them yet).
+ * Watch mic_meter[n].peak / .peak_pct while talking. */
+volatile Audio_Meter mic_meter[4];
 volatile uint32_t audio_frames;
 /* Audio runs on SAI1 DMA: each DMA half-buffer is AUDIO_BLOCK_FRAMES frames (167 us),
  * processed in the DMA interrupt by Audio_ProcessBlock(). Diagnostics:
@@ -195,6 +212,13 @@ volatile uint32_t audio_frames;
  * delay ANC has to work against. Smaller blocks mean more interrupts (6000 / s). */
 #define AUDIO_BLOCK_FRAMES 8U
 #define AUDIO_BUF_WORDS    (2U * AUDIO_BLOCK_FRAMES * 2U)   /* 2 halves x frames x 2 slots */
+/* The codec sends all four ADCs (AIN0-3) in TDM slots 0-3; the receive side takes all
+ * four, the speakers use slots 0-1. */
+#define AUDIO_RX_SLOTS     4U
+/* Which codec input each mic is on: mic[0] = reference (AIN3), mic[1] = error (AIN2).
+ * Used by ANC, passthrough and the streams. mic_meter[n] always shows codec input n. */
+static const uint8_t mic_slot[2] = { 3U, 2U };
+#define AUDIO_RX_WORDS     (2U * AUDIO_BLOCK_FRAMES * AUDIO_RX_SLOTS)
 volatile uint32_t audio_blocks;
 volatile uint32_t audio_isr_max_cycles;
 /* Blocks whose processing took longer than a block (the speaker then plays stale data
@@ -202,7 +226,7 @@ volatile uint32_t audio_isr_max_cycles;
 volatile uint32_t audio_overruns;
 volatile uint32_t audio_tx_underruns;
 volatile uint32_t audio_sai_errors;
-static uint32_t audio_rx_buf[AUDIO_BUF_WORDS];
+static uint32_t audio_rx_buf[AUDIO_RX_WORDS];
 static uint32_t audio_tx_buf[AUDIO_BUF_WORDS];
 static DMA_HandleTypeDef hdma_sai1_a;
 static DMA_HandleTypeDef hdma_sai1_b;
@@ -292,7 +316,7 @@ static Audio_Clip clip = { audio_clip, AUDIO_CLIP_LEN, 0, 0, 2 };
  * where it toggles the tone / ANC. Playback starts automatically when the 10 s recording
  * ends. Red (PC2) flashes while recording, green (PC3) is on during playback. Stored at 16 kHz (1/3 of 48 kHz)
  * so 10 s of both mics fits in RAM. */
-#define REC_SECONDS     10U
+#define REC_SECONDS     5U
 #define REC_RATIO       3U
 #define REC_LEN         (REC_SECONDS * 48000U / REC_RATIO)
 /* PCB pins. LEDs light when high. */
@@ -320,12 +344,25 @@ static Audio_Clip rec_clip[2];
  * mic 2 for the second, played on both speakers; red flashes during the mic 1
  * half, blue (PC7) during the mic 2 half. */
 volatile uint8_t rec_split_test = 0;
+/* Mono recording from one codec input, played on both speakers: 0..3 = AIN0..AIN3
+ * (mic_meter[n] shows input n). Set to 0xFF for the normal two-mic recording above. */
+#define REC_MONO_OFF 0xFFU
+volatile uint8_t rec_mono_input = 3;
+/* Playback is scaled so the loudest recorded sample reaches REC_PLAY_TARGET of full
+ * scale (the mics are much quieter than the song). Live Watch: rec_peak = loudest
+ * recorded sample (24-bit counts), rec_play_gain = gain used, rec_count = recordings
+ * started (goes up on each mode button press). */
+#define REC_PLAY_TARGET  0.5f
+#define REC_PLAY_MAX_GAIN 64.0f
+volatile uint32_t rec_peak;
+volatile float rec_play_gain = 1.0f;
+volatile uint32_t rec_count;
 #define REC_SPLIT_FRAMES (REC_SECONDS * 48000U / 2U)
 static Audio_Button rec_button;
 /* Tone mode (audio_mode = 3): the mode button (PC1) turns the tone on and off
  * instead of starting a recording. Blue (PC7) is on while the tone plays. */
 static Audio_Button tone_button;
-volatile uint8_t tone_enabled = 1;
+volatile uint8_t tone_enabled = 0;   /* starts off; the mode button turns it on */
 /* Record / playback state, used only by the audio interrupt. */
 static uint32_t play_left;
 static uint32_t led_count;
@@ -727,8 +764,12 @@ static HAL_StatusTypeDef Audio_Start(void)
   /* No interrupt for the speaker DMA (channel 2): see GPDMA1_Channel1_IRQHandler. */
 
   Audio_StopSai();
+  /* Receive all four TDM slots (CubeMX sets up only 0 and 1). The block is disabled here. */
+  hsai_BlockA1.SlotInit.SlotActive = (1U << AUDIO_RX_SLOTS) - 1U;
+  SAI1_Block_A->SLOTR = (SAI1_Block_A->SLOTR & ~SAI_xSLOTR_SLOTEN)
+                        | (((1U << AUDIO_RX_SLOTS) - 1U) << SAI_xSLOTR_SLOTEN_Pos);
   if (HAL_SAI_Transmit_DMA(&hsai_BlockB1, (uint8_t *)audio_tx_buf, AUDIO_BUF_WORDS) != HAL_OK
-      || HAL_SAI_Receive_DMA(&hsai_BlockA1, (uint8_t *)audio_rx_buf, AUDIO_BUF_WORDS) != HAL_OK)
+      || HAL_SAI_Receive_DMA(&hsai_BlockA1, (uint8_t *)audio_rx_buf, AUDIO_RX_WORDS) != HAL_OK)
   {
     return HAL_ERROR;
   }
@@ -745,10 +786,12 @@ static void Audio_StartPlayback(void)
   for (uint32_t ch = 0; ch < 2; ch++)
   {
     /* In the split test both outputs play the single track in rec_buf[0]. */
-    uint32_t src = rec_split_test ? 0U : ch;
+    uint32_t src = (rec_split_test || rec_mono_input != REC_MONO_OFF) ? 0U : ch;
     rec_clip[ch] = (Audio_Clip){ rec_buf[src], recorder[src].len, 0, 0, REC_RATIO };
   }
   play_left = recorder[0].len * REC_RATIO;
+  float gain = (rec_peak > 0U) ? (REC_PLAY_TARGET * 8388608.0f) / (float)rec_peak : 1.0f;
+  rec_play_gain = (gain > REC_PLAY_MAX_GAIN) ? REC_PLAY_MAX_GAIN : (gain < 1.0f ? 1.0f : gain);
   app_state = APP_PLAYING;
   HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_SET);
 }
@@ -813,10 +856,16 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
   {
     int32_t mic[2];
     int32_t codec_in[2];
+    int32_t ain[AUDIO_RX_SLOTS];   /* all four codec inputs, AIN0..AIN3 */
+    for (uint32_t ch = 0; ch < AUDIO_RX_SLOTS; ch++)
+    {
+      ain[ch] = Audio_FromSai24(rx[AUDIO_RX_SLOTS * f + ch]);
+      Audio_MeterAdd((Audio_Meter *)&mic_meter[ch], ain[ch]);
+    }
     for (uint32_t ch = 0; ch < 2; ch++)
     {
       /* The codec's inputs, used directly when MIC_SOURCE_ADC = 0 and for comparison. */
-      codec_in[ch] = Audio_FromSai24(rx[2 * f + ch]);
+      codec_in[ch] = ain[mic_slot[ch]];
       if (stream_mode == 3)
       {
         Audio_MeterAdd(&codec_meter[ch], codec_in[ch]);
@@ -832,8 +881,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
 #else
       mic[ch] = codec_in[ch];
 #endif
-      Audio_MeterAdd((Audio_Meter *)&mic_meter[ch], mic[ch]);
-      int32_t dev = mic[ch] - mic_meter[ch].dc;
+      int32_t dev = mic[ch] - mic_meter[mic_slot[ch]].dc;
       uint32_t mag = (dev < 0) ? (uint32_t)(-(int64_t)dev) : (uint32_t)dev;
       if (mag > stream_peak[ch])
       {
@@ -868,6 +916,9 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       Audio_RecStart(&recorder[0]);
       Audio_RecStart(&recorder[1]);
       app_state = APP_RECORDING;
+      rec_peak = 0;
+      rec_play_gain = 1.0f;
+      rec_count++;
       led_count = 0;
       rec_frames = 0;
       HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
@@ -895,7 +946,17 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         }
       }
       uint8_t full;
-      if (rec_split_test)
+      if (rec_mono_input < AUDIO_RX_SLOTS)
+      {
+        int32_t s_in = ain[rec_mono_input];
+        uint32_t mag = (s_in < 0) ? (uint32_t)(-(int64_t)s_in) : (uint32_t)s_in;
+        if (mag > rec_peak)
+        {
+          rec_peak = mag;
+        }
+        full = Audio_RecAdd(&recorder[0], s_in);
+      }
+      else if (rec_split_test)
       {
         full = Audio_RecAdd(&recorder[0], second_half ? mic[1] : mic[0]);
       }
@@ -914,8 +975,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     }
     else if (app_state == APP_PLAYING)
     {
-      out[0] = Audio_ClipNext(&rec_clip[0]);
-      out[1] = Audio_ClipNext(&rec_clip[1]);
+      out[0] = (int32_t)((float)Audio_ClipNext(&rec_clip[0]) * rec_play_gain);
+      out[1] = (int32_t)((float)Audio_ClipNext(&rec_clip[1]) * rec_play_gain);
       if (--play_left == 0U)
       {
         app_state = APP_IDLE;
@@ -947,6 +1008,14 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
         anc.continuous = ANC_CONTINUOUS;
         Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
+        anc_lp_applied = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+      }
+      uint32_t lp_key = anc_lp_hz | (anc_dil << 24);   /* lp <= 20000 < 2^24 */
+      if (lp_key != anc_lp_applied)
+      {
+        Anc_SetMaxStride(&anc, lp_key >> 24);
+        Anc_SetLowpass(&anc, 48000.0f, (float)(lp_key & 0xFFFFFFU));
+        anc_lp_applied = lp_key;
       }
       Anc_Phase phase_before = anc.phase;
       uint32_t t_anc = DWT->CYCCNT;
@@ -980,7 +1049,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       {
         for (uint32_t ch = 0; ch < 2; ch++)
         {
-          float v = (float)(mic[ch] - mic_meter[ch].dc) * (1.0f / 8388608.0f);
+          float v = (float)(mic[ch] - mic_meter[mic_slot[ch]].dc) * (1.0f / 8388608.0f);
           anc_meas_acc[ch] += v * v;
         }
         anc_meas_out_acc += anti * anti;
@@ -989,7 +1058,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
           float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
           anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
           anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
-          float xf_ms = 2.0f * anc.xf_energy / (float)ANC_W_TAPS;
+          float xf_ms = 2.0f * anc.xf_energy / (float)anc.w_n;
           anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
           anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
           anc_meas_out_acc = 0.0f;
@@ -1027,8 +1096,11 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
 
       /* Speaker 1 = anti-noise, speaker 2 = noise source. The noise source must be
        * silent while the speaker 1 -> mic 2 path is learned. */
-      out[0] = (int32_t)(anti * 8388607.0f);
-      out[1] = (ANC_PLAY_NOISE && anc.phase != ANC_CALIBRATE) ? Audio_ToneNext(&anc_noise) : 0;
+      int32_t anti_s = (int32_t)(anti * 8388607.0f);
+      int32_t noise_s = (ANC_PLAY_NOISE && anc_speaker != 2U && anc.phase != ANC_CALIBRATE)
+                        ? Audio_ToneNext(&anc_noise) : 0;
+      out[0] = (anc_speaker == 1U) ? noise_s : anti_s;
+      out[1] = (anc_speaker == 0U) ? noise_s : anti_s;
       /* Blue LED: ANC actually running (not when calibration was judged untrustworthy,
        * or while paused with the mode button). */
       HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, (anc.phase == ANC_ON && anc.cal_ok && anc.enabled)
@@ -1166,7 +1238,7 @@ void GPDMA1_Channel1_IRQHandler(void)
   if (sr & DMA_CSR_TCF)
   {
     GPDMA1_Channel1->CFCR = DMA_CFCR_TCF;
-    Audio_ProcessBlock(&audio_rx_buf[AUDIO_BUF_WORDS / 2U], &audio_tx_buf[AUDIO_BUF_WORDS / 2U]);
+    Audio_ProcessBlock(&audio_rx_buf[AUDIO_RX_WORDS / 2U], &audio_tx_buf[AUDIO_BUF_WORDS / 2U]);
   }
 }
 /* USER CODE END 0 */
