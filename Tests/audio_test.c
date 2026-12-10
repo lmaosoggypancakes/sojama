@@ -145,6 +145,58 @@ int main(void)
     if (got != want3[i]) { printf("FAIL clip3[%u] = %d, want %d\n", i, got, want3[i]); fails++; }
   }
 
+  /* Block meter: same results as adding the samples one by one */
+  {
+    Audio_Meter m1, m2;
+    memset(&m1, 0, sizeof m1);
+    memset(&m2, 0, sizeof m2);
+    for (unsigned w = 0; w < 3; w++)
+    {
+      for (unsigned blk = 0; blk < AUDIO_METER_WINDOW / 8U; blk++)
+      {
+        int64_t sum = 0;
+        uint32_t max_dev = 0;
+        for (unsigned f = 0; f < 8U; f++)
+        {
+          unsigned i = blk * 8U + f;
+          int32_t s = 1000 + (int32_t)((i * 2654435761U) >> 9) - 4194304 - (int32_t)(w * 100000U);
+          if (i == 1234U) { s = -8388608; }
+          Audio_MeterAdd(&m1, s);
+          int32_t d = s - m2.dc;
+          uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
+          sum += s;
+          if (mag > max_dev) { max_dev = mag; }
+        }
+        Audio_MeterAddBlock(&m2, sum, max_dev, 8U);
+      }
+      CHECK(m1.dc == m2.dc && m1.peak == m2.peak && m1.peak_pct == m2.peak_pct);
+    }
+  }
+
+  /* Block button: same debounce in blocks of 8 frames */
+  {
+    Audio_Button bb;
+    memset(&bb, 0, sizeof bb);
+    int bp = 0;
+    for (int i = 0; i < 100; i++) { bp += Audio_ButtonPressedN(&bb, i & 1, 8U); }
+    CHECK(bp == 0);
+    for (unsigned i = 0; i < AUDIO_BUTTON_FRAMES / 8U; i++) { bp += Audio_ButtonPressedN(&bb, 1, 8U); }
+    CHECK(bp == 0);
+    for (unsigned i = 0; i < 3; i++) { bp += Audio_ButtonPressedN(&bb, 1, 8U); }
+    CHECK(bp == 1);
+    for (unsigned i = 0; i < 500; i++) { bp += Audio_ButtonPressedN(&bb, 1, 8U); }
+    CHECK(bp == 1);
+  }
+
+  /* SAI conversion: inline version matches */
+  {
+    uint32_t words[] = { 0, 1, 0x7FFFFF, 0x800000, 0xFFFFFF, 0xAB123456U, 0xFF800001U };
+    for (unsigned i = 0; i < sizeof words / sizeof words[0]; i++)
+    {
+      CHECK(Audio_FromSai24Inline(words[i]) == Audio_FromSai24(words[i]));
+    }
+  }
+
   /* Button: 20 ms debounce, one event per press, bounces ignored */
   Audio_Button b;
   memset(&b, 0, sizeof b);

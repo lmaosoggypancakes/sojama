@@ -21,6 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "board.h"
+#include "cal_store.h"
 #include "adau1372.h"
 #include "audio_clip.h"
 #include "audio.h"
@@ -28,6 +30,9 @@
 #include "uart_comm.h"
 #include "codec_test.h"
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* USER CODE END Includes */
@@ -55,12 +60,17 @@ SAI_HandleTypeDef hsai_BlockA1;
 SAI_HandleTypeDef hsai_BlockB1;
 
 /* USER CODE BEGIN PV */
+#if defined(BOARD_PCB)
 I2C_HandleTypeDef hi2c1;   /* PCB: the codec is on I2C1 (PB8 SCL, PB9 SDA) */
-ADAU1372_HandleTypeDef codec = { .hi2c = &hi2c1, .addr = ADAU1372_I2C_ADDR_BASE };
+#define CODEC_I2C (&hi2c1)
+#else
+#define CODEC_I2C (&hi2c2) /* Nucleo: the codec breakout is on I2C2 (PF1 SCL, PF0 SDA) */
+#endif
+ADAU1372_HandleTypeDef codec = { .hi2c = CODEC_I2C, .addr = ADAU1372_I2C_ADDR_BASE };
 
 /* Matches SAI1: 48 kHz, 4 x 32-bit TDM slots, STM32 drives BCLK and a
- * 1-bit frame sync pulse. The codec's MCLK is the PCB's 12.288 MHz oscillator, which
- * also feeds PH0 (HSE). */
+ * 1-bit frame sync pulse. The codec's MCLK is 12.288 MHz: on the PCB from its oscillator,
+ * which also feeds PH0 (HSE); on the Nucleo from the STM32 (SAI1_MCLK_A, PE2). */
 static const ADAU1372_ConfigTypeDef codec_cfg = {
   .mclk_hz      = 12288000,
   .sample_rate  = 48000,
@@ -77,7 +87,8 @@ static const ADAU1372_ConfigTypeDef codec_cfg = {
  * 0 = song clip, 1 = mic passthrough (mic 1 left, mic 2 right), 2 = silence,
  * 3 = test tone on both speakers (TONE_HZ at TONE_LEVEL),
  * 4 = ANC demo (see below), 5 = speaker identification test (see below),
- * 6 = speaker 1 crosstalk test (see below). */
+ * 6 = speaker 1 crosstalk test (see below), 7 = four-mic monitor (see mic4_peak).
+ * Also set over the UART: a line "0".."7" (see handle_command). */
 volatile uint8_t audio_mode = 4;
 #define TONE_HZ    1000.0f
 #define TONE_LEVEL 0.25f     /* peak, fraction of full scale: -12 dBFS */
@@ -103,6 +114,12 @@ static Audio_Tone tone;
 #define ANC_HZ          500.0f
 #define ANC_NOISE_LEVEL 0.25f    /* -12 dBFS */
 #define ANC_PROBE_LEVEL 0.1f     /* calibration white noise peak, -20 dBFS */
+/* Calibration white noise peak per ear, % of full scale (command "probe"): 10 % =
+ * ANC_PROBE_LEVEL; each doubling is +6 dB of SNR. An ear whose error mic hears its
+ * speaker poorly (sealed padding, weak coupling) calibrates better louder. Up to
+ * ANC_PROBE_MAX_PCT, for the ears' sake. The saved model does not depend on it. */
+#define ANC_PROBE_MAX_PCT 40U
+static uint8_t anc_probe_pct[2] = { 10U, 10U };
 /* ANC frequency limit (from esp_anc): the reference is low-passed at this frequency, so
  * the anti-noise only works below it (-3 dB at the cutoff, -12 dB per octave above).
  * ANC cancels low frequencies well; higher up the speaker -> mic model is weakest and the
@@ -110,16 +127,93 @@ static Audio_Tone tone;
  * Changeable from Live Watch while ANC runs. */
 #define ANC_LP_HZ 400U
 volatile uint32_t anc_lp_hz = ANC_LP_HZ;
-/* Where the anti-noise (and the calibration white noise) plays: 0 = left (HPOUTL),
- * 1 = right (HPOUTR), 2 = both. Change it only before calibration (set audio_mode to
- * something else and back to 4 to recalibrate). The ANC_PLAY_NOISE tone uses the
- * other side, so it is off with 2. */
+/* Where mode 4's anti-noise (and the calibration white noise) plays: 0 = codec L output,
+ * 1 = codec R output, 2 = both. Set from the ear ("side A" / "side B") each time mode 4
+ * starts; from the debugger it can be changed after that, before calibration ends. The
+ * ANC_PLAY_NOISE tone uses the other side, so it is off with 2. */
 volatile uint8_t anc_speaker = 1;
 /* Widest tap spacing of the dilated ANC filter (1..ANC_W_STRIDE_MAX); the spacing in
  * use also depends on anc_lp_hz (see anc.h). 1 = the original 64 adjacent taps. */
 volatile uint32_t anc_dil = ANC_W_STRIDE_MAX;
 static uint32_t anc_lp_applied = UINT32_MAX;
 Anc anc;
+/* Set-up handshake: anything that clears or reshapes `anc` (Anc_Init on entering mode 4,
+ * Anc_SetLowpass / Anc_SetMaxStride when anc_lp_hz / anc_dil change) is done by the main
+ * loop, not the audio interrupt, which it would hold up for several blocks. The interrupt
+ * only touches `anc` while anc_ready is set (and plays silence otherwise); the main loop
+ * clears anc_ready first. The interrupt can preempt the main loop but not the other way
+ * round, so once anc_ready reads 0 in the main loop the interrupt is not using `anc`. */
+static volatile uint8_t anc_ready;
+static volatile uint8_t anc_setup_req;   /* interrupt -> main loop: entering mode 4 */
+/* Saved calibrations (cal_store.c), one slot per ear: 0 = A (right), 1 = B (left). On
+ * entering mode 4 / 8 a loop with a saved calibration starts from it, without
+ * calibrating; "cal" (or "cal A" / "cal B") calibrates afresh, "save" keeps the current
+ * one. Mode 4 runs one ear's loop alone ("side A" / "side B", B by default), the same
+ * loop and slot as in mode 8, so each ear can be calibrated and saved on its own. */
+static volatile uint8_t anc_side_req = 1;  /* command "side": 0 = A, 1 = B */
+static uint8_t anc_side = 1;               /* mode 4's ear, set with the loop (set-up) */
+static volatile uint8_t anc_force_cal;    /* main loop: next mode 4 set-up calibrates */
+static uint8_t anc_from_saved;            /* mode 4's loop started from the saved one */
+/* Mode 4 calibration diagnostics: largest |error mic sample| (raw, DC included: clipping
+ * shows as ~8388608) while calibrating. */
+static volatile uint32_t anc_cal_err_peak;
+
+/* Dual ANC (audio_mode 8): two copies of the ANC demo, one per side, using all four mics
+ * (wiring checked with mode 5: AIN0 = R err, AIN1 = R ref, AIN2 = L err, AIN3 = L ref;
+ * the codec's outputs are crossed, its L output drives the right speaker):
+ *   ANC A (right): reference AIN1, error AIN0, anti-noise on codec output L (0)
+ *   ANC B (left):  reference AIN3, error AIN2, anti-noise on codec output R (1)
+ * B is mode 4's loop. Both pairings differ from esp_anc's table (different board).
+ * As on the ESP, calibration runs one loop at a time so each learns its own speaker ->
+ * error mic path without the other speaker in it: A calibrates (B silent), then B
+ * (A running but held silent), then both run continuously. Keep the room quiet for the
+ * whole 7 s. B1 / "a" pause and resume both loops; "a A" / "a B" switch one. Unlike the
+ * ESP, which ran B on its second core, both loops run in the one audio interrupt. */
+typedef struct
+{
+  char name;
+  uint8_t ref, err;     /* codec inputs (AIN number) */
+  uint8_t spk;          /* codec output: 0 = L, 1 = R */
+  const char *side;
+} Dual_Cfg;
+static const Dual_Cfg dual_cfg[2] = {
+  { 'A', 1U, 0U, 0U, "right" },
+  { 'B', 3U, 2U, 1U, "left" },
+};
+static Anc anc_dual[2];
+/* dual_stage: the loop calibrating now (0 = A, 1 = B), or DUAL_RUN when none is. Loops
+ * waiting to calibrate (dual_pending) are not run at all; the others run, held silent
+ * while one calibrates so it learns only its own speaker. */
+#define DUAL_RUN 2U
+static volatile uint8_t dual_stage = DUAL_RUN;
+static volatile uint8_t dual_pending;     /* bit i: loop i still has to calibrate */
+static uint8_t dual_from_saved;           /* bit i: loop i started from its saved calibration */
+static volatile uint8_t dual_enabled = 1;             /* both loops on (1) or paused (0) */
+/* Each loop on its own ("a A" / "a B"), kept across recalibration. A loop runs when
+ * dual_enabled, its dual_loop_on and its cal_ok are all set. */
+static volatile uint8_t dual_loop_on[2] = { 1, 1 };
+/* Set-up handshake, as for mode 4 (anc_ready): the main loop does Anc_Init.
+ * dual_setup_req: bit i = (re)start loop i (entering mode 8: both; "cal A": A only);
+ * dual_force_cal: bit i = calibrate it even if a calibration is saved. */
+static volatile uint8_t dual_ready;
+static volatile uint8_t dual_setup_req;
+static volatile uint8_t dual_force_cal;
+static uint32_t dual_lp_applied = UINT32_MAX;
+/* Mode button (B1) presses in modes 4 / 8, reported by the main loop: the interrupt
+ * sets BTN_EV_TOGGLED or BTN_EV_IGNORED. */
+#define BTN_EV_TOGGLED 1U
+#define BTN_EV_IGNORED 2U
+static volatile uint8_t btn_event;
+
+/* Apply dual_enabled / dual_loop_on to the loops. From the audio interrupt, or from the
+ * main loop with interrupts off. */
+static void dual_apply_enabled(void)
+{
+  for (uint32_t i = 0; i < 2U; i++)
+  {
+    anc_dual[i].enabled = (dual_enabled && dual_loop_on[i]) ? 1U : 0U;
+  }
+}
 /* Anc_Process() execution time, from the DWT cycle counter (160 cycles = 1 us; one
  * frame is 3333 cycles, a block of AUDIO_BLOCK_FRAMES 26667). All-time maxima per ANC phase, plus a
  * 1 s window sent over UART as "TIME,<avg>,<max>,<isr max>" (cycles; the window's
@@ -200,6 +294,13 @@ static uint8_t xtalk_report_on;
  * AIN3 (metered only; nothing else uses them yet).
  * Watch mic_meter[n].peak / .peak_pct while talking. */
 volatile Audio_Meter mic_meter[4];
+/* Four-mic monitor (audio_mode 7, as in esp_anc): the speakers stay silent and, with
+ * stream_mode 1, all four codec inputs are sent every 50 ms as
+ * "MIC4,<p0>,<p1>,<p2>,<p3>\r\n" (each the largest |sample - dc| of AIN0..AIN3 in the
+ * period, 0..8388608 as in the MIC line; Tests/mic4_plot.py). Also sent in mode 5
+ * (speaker identification: which mics hear which speaker). */
+static uint32_t mic4_peak[4];
+static uint32_t mic4_report[4];
 volatile uint32_t audio_frames;
 /* Audio runs on SAI1 DMA: each DMA half-buffer is AUDIO_BLOCK_FRAMES frames (167 us),
  * processed in the DMA interrupt by Audio_ProcessBlock(). Diagnostics:
@@ -218,6 +319,8 @@ volatile uint32_t audio_frames;
 /* Which codec input each mic is on: mic[0] = reference (AIN3), mic[1] = error (AIN2).
  * Used by ANC, passthrough and the streams. mic_meter[n] always shows codec input n. */
 static const uint8_t mic_slot[2] = { 3U, 2U };
+/* The same for mode 4: its ear's reference and error inputs (anc_side; set-up). */
+static uint8_t mode4_slot[2] = { 3U, 2U };
 #define AUDIO_RX_WORDS     (2U * AUDIO_BLOCK_FRAMES * AUDIO_RX_SLOTS)
 volatile uint32_t audio_blocks;
 volatile uint32_t audio_isr_max_cycles;
@@ -225,7 +328,21 @@ volatile uint32_t audio_isr_max_cycles;
  * and the timing ANC relies on is broken). Should stay 0. */
 volatile uint32_t audio_overruns;
 volatile uint32_t audio_tx_underruns;
+/* Times the mic FIFO overflowed (a sample was lost because the DMA was late). */
+volatile uint32_t audio_rx_overruns;
 volatile uint32_t audio_sai_errors;
+/* Longest block since the main loop last read it (for the AUDIO,stall line). */
+volatile uint32_t audio_win_max_cycles;
+/* Block processing time for the once-a-second LOAD line (mode 4): sum, count, maximum,
+ * taken and cleared by the main loop. */
+static volatile uint32_t audio_load_sum, audio_load_n, audio_load_max;
+/* Where a block's time goes, summed over the same window: [0] inputs (conversion,
+ * meters, peaks, buttons), [1] mode logic without Anc_Process, [2] Anc_Process,
+ * [3] outputs and streams. The rest of the block (SAI flags, bookkeeping) is the LOAD
+ * average minus these. */
+static volatile uint32_t audio_prof[4];
+/* CPU budget, from the DWT cycle counter (runs at the 160 MHz core clock). */
+#define AUDIO_FRAME_CYCLES (160000000U / 48000U)   /* 3333 */
 static uint32_t audio_rx_buf[AUDIO_RX_WORDS];
 static uint32_t audio_tx_buf[AUDIO_BUF_WORDS];
 static DMA_HandleTypeDef hdma_sai1_a;
@@ -319,16 +436,8 @@ static Audio_Clip clip = { audio_clip, AUDIO_CLIP_LEN, 0, 0, 2 };
 #define REC_SECONDS     5U
 #define REC_RATIO       3U
 #define REC_LEN         (REC_SECONDS * 48000U / REC_RATIO)
-/* PCB pins. LEDs light when high. */
-#define LED_PORT        GPIOC
-#define LED_RED_PIN     GPIO_PIN_2
-#define LED_GREEN_PIN   GPIO_PIN_3
-#define LED_YELLOW_PIN  GPIO_PIN_6   /* unused so far */
-#define LED_BLUE_PIN    GPIO_PIN_7
-#define MODE_BTN_PORT   GPIOC
-#define MODE_BTN_PIN    GPIO_PIN_1
-#define POWER_BTN_PORT  GPIOA
-#define POWER_BTN_PIN   GPIO_PIN_0   /* input, unused so far */
+/* LED and button pins: board.h (they differ between the Nucleo and the PCB). The colours
+ * named in comments here are the PCB's; on the Nucleo red = LD3, green = LD1, blue = LD2. */
 static uint32_t mode_btn_idle;       /* level of the mode button at start-up (not pressed) */
 #define LED_FLASH_FRAMES 6000U   /* 125 ms at 48 kHz */
 typedef enum { APP_IDLE, APP_RECORDING, APP_PLAYING } App_State;
@@ -359,6 +468,9 @@ volatile float rec_play_gain = 1.0f;
 volatile uint32_t rec_count;
 #define REC_SPLIT_FRAMES (REC_SECONDS * 48000U / 2U)
 static Audio_Button rec_button;
+#if BOARD_HAS_REC_PLAY_BTNS
+static Audio_Button play_button;
+#endif
 /* Tone mode (audio_mode = 3): the mode button (PC1) turns the tone on and off
  * instead of starting a recording. Blue (PC7) is on while the tone plays. */
 static Audio_Button tone_button;
@@ -486,6 +598,7 @@ __attribute__((unused)) static void I2C_ConnectionTest(void)
   }
 }
 
+#if defined(BOARD_PCB)
 /* PCB clock: the 12.288 MHz oscillator on PH0 also feeds the codec's MCLKIN, so run the
  * SAI from it and the two stay in step. PLL2 = 12.288 x 40 / 5 = 98.304 MHz, the same as
  * PeriphCommonClock_Config() makes from HSI. Call while PLL2 is still on HSI. */
@@ -554,6 +667,7 @@ static HAL_StatusTypeDef Board_I2C1_Init(void)
   hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
   return HAL_I2C_Init(&hi2c1);
 }
+#endif /* BOARD_PCB */
 
 /* Stop both SAI1 blocks at the end of the current frame and empty their FIFOs. */
 static void Audio_StopSai(void)
@@ -793,7 +907,7 @@ static void Audio_StartPlayback(void)
   float gain = (rec_peak > 0U) ? (REC_PLAY_TARGET * 8388608.0f) / (float)rec_peak : 1.0f;
   rec_play_gain = (gain > REC_PLAY_MAX_GAIN) ? REC_PLAY_MAX_GAIN : (gain < 1.0f ? 1.0f : gain);
   app_state = APP_PLAYING;
-  HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_SET);
+  LED_WRITE(GREEN, 1);
 }
 
 #if MIC_SOURCE_ADC
@@ -852,66 +966,126 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
   Adc_ReadBlock(adc_frames);
 #endif
 
-  for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
+  /* Settings read once per block (the main loop may change them at any time). */
+  const uint8_t mode_blk = audio_mode;
+  const uint8_t smode = stream_mode;
+  /* Codec inputs of mic[0] (reference) / mic[1] (error): mode 4 follows its ear. */
+  const uint8_t *in_slot = (mode_blk == 4U) ? mode4_slot : mic_slot;
+  /* Peaks for the MIC / MIC4 / LVL streams, only tracked while a stream can send them. */
+  const uint8_t track_mic4 = (smode == 1U) && (mode_blk == 5U || mode_blk == 7U || mode_blk == 8U);
+  const uint8_t track_peaks = (smode == 1U || smode == 3U);
+  uint32_t prof_in = 0, prof_mode = 0, prof_out = 0, prof_anc = 0;
+
+  /* ---- Inputs, once per block: the per-frame work below only reads ain_blk. ---- */
+  int32_t ain_blk[AUDIO_BLOCK_FRAMES][AUDIO_RX_SLOTS];   /* AIN0..AIN3 per frame */
+  uint32_t ain_dev[AUDIO_RX_SLOTS];                       /* block's max |sample - dc| */
+  int32_t ain_dc[AUDIO_RX_SLOTS];                         /* meter DC used for it */
+  for (uint32_t ch = 0; ch < AUDIO_RX_SLOTS; ch++)
   {
-    int32_t mic[2];
-    int32_t codec_in[2];
-    int32_t ain[AUDIO_RX_SLOTS];   /* all four codec inputs, AIN0..AIN3 */
-    for (uint32_t ch = 0; ch < AUDIO_RX_SLOTS; ch++)
+    const int32_t dc = mic_meter[ch].dc;
+    int32_t sum = 0;   /* 8 x 2^23 fits */
+    uint32_t max_dev = 0;
+    for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
     {
-      ain[ch] = Audio_FromSai24(rx[AUDIO_RX_SLOTS * f + ch]);
-      Audio_MeterAdd((Audio_Meter *)&mic_meter[ch], ain[ch]);
-    }
-    for (uint32_t ch = 0; ch < 2; ch++)
-    {
-      /* The codec's inputs, used directly when MIC_SOURCE_ADC = 0 and for comparison. */
-      codec_in[ch] = ain[mic_slot[ch]];
-      if (stream_mode == 3)
+      int32_t v = Audio_FromSai24Inline(rx[AUDIO_RX_SLOTS * f + ch]);
+      ain_blk[f][ch] = v;
+      sum += v;
+      int32_t d = v - dc;
+      uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
+      if (mag > max_dev)
       {
-        Audio_MeterAdd(&codec_meter[ch], codec_in[ch]);
-        int32_t cdev = codec_in[ch] - codec_meter[ch].dc;
-        uint32_t cmag = (cdev < 0) ? (uint32_t)(-(int64_t)cdev) : (uint32_t)cdev;
-        if (cmag > stream_peak[2U + ch])
+        max_dev = mag;
+      }
+    }
+    ain_dc[ch] = dc;
+    ain_dev[ch] = max_dev;
+    Audio_MeterAddBlock((Audio_Meter *)&mic_meter[ch], sum, max_dev, AUDIO_BLOCK_FRAMES);
+    if (track_mic4 && max_dev > mic4_peak[ch])
+    {
+      mic4_peak[ch] = max_dev;
+    }
+  }
+  for (uint32_t ch = 0; ch < 2; ch++)
+  {
+    const uint32_t slot = in_slot[ch];
+    if (smode == 3U)
+    {
+      /* The codec's own inputs, for comparison with the ADC mics (LVL stream). */
+      const int32_t cdc = codec_meter[ch].dc;
+      int32_t csum = 0;
+      uint32_t cmax = 0;
+      for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
+      {
+        int32_t v = ain_blk[f][slot];
+        csum += v;
+        int32_t d = v - cdc;
+        uint32_t mag = (d < 0) ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
+        if (mag > cmax)
         {
-          stream_peak[2U + ch] = cmag;
+          cmax = mag;
         }
       }
-#if MIC_SOURCE_ADC
-      mic[ch] = Audio_FromAdc14(&adc_in[ch], adc_frames[f][ch]);
-#else
-      mic[ch] = codec_in[ch];
-#endif
-      int32_t dev = mic[ch] - mic_meter[mic_slot[ch]].dc;
-      uint32_t mag = (dev < 0) ? (uint32_t)(-(int64_t)dev) : (uint32_t)dev;
-      if (mag > stream_peak[ch])
+      Audio_MeterAddBlock(&codec_meter[ch], csum, cmax, AUDIO_BLOCK_FRAMES);
+      if (cmax > stream_peak[2U + ch])
       {
-        stream_peak[ch] = mag;
+        stream_peak[2U + ch] = cmax;
       }
     }
+#if !MIC_SOURCE_ADC
+    /* mic[ch] is codec input in_slot[ch], so its peak is that input's block peak. */
+    if (track_peaks && ain_dev[slot] > stream_peak[ch])
+    {
+      stream_peak[ch] = ain_dev[slot];
+    }
+#endif
+  }
 
-    /* Buttons read straight from the input registers (HAL calls cost more, every frame). */
+  /* Buttons, once per block, straight from the input registers. The mode button toggles
+   * the tone (mode 3) or ANC (mode 4, after calibration); in the other modes it starts a
+   * recording. */
+  {
     uint8_t mode_raw = (MODE_BTN_PORT->IDR & MODE_BTN_PIN) != mode_btn_idle;
-    /* The mode button toggles the tone (mode 3) or ANC (mode 4, after calibration); in the other
-     * modes it starts a recording. */
-    uint8_t tone_mode = (audio_mode == 3) && (app_state == APP_IDLE);
-    uint8_t anc_mode = (audio_mode == 4) && (app_state == APP_IDLE);
-    if (Audio_ButtonPressed(&tone_button, (tone_mode || anc_mode) && mode_raw))
+    uint8_t tone_mode = (mode_blk == 3) && (app_state == APP_IDLE);
+    uint8_t anc_mode = (mode_blk == 4 || mode_blk == 8) && (app_state == APP_IDLE);
+    if (Audio_ButtonPressedN(&tone_button, (tone_mode || anc_mode) && mode_raw, AUDIO_BLOCK_FRAMES))
     {
       if (tone_mode)
       {
         tone_enabled = !tone_enabled;
       }
-      else if (anc.phase != ANC_CALIBRATE)
+      else if (mode_blk == 8)
+      {
+        if (dual_ready && dual_stage == DUAL_RUN)
+        {
+          dual_enabled = !dual_enabled;
+          dual_apply_enabled();
+          btn_event = BTN_EV_TOGGLED;
+        }
+        else
+        {
+          btn_event = BTN_EV_IGNORED;
+        }
+      }
+      else if (anc_ready && anc.phase != ANC_CALIBRATE)
       {
         anc.enabled = !anc.enabled;
+        btn_event = BTN_EV_TOGGLED;
+      }
+      else
+      {
+        btn_event = BTN_EV_IGNORED;
       }
     }
     if (tone_mode)
     {
-      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, tone_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      LED_WRITE(BLUE, tone_enabled);
     }
     uint8_t rec_raw = !tone_mode && !anc_mode && mode_raw;
-    if (Audio_ButtonPressed(&rec_button, rec_raw))
+#if BOARD_HAS_REC_PLAY_BTNS
+    /* Nucleo: the record button (to GND) records in any mode, as on interim-demo. */
+    rec_raw = rec_raw || ((REC_BTN_PORT->IDR & REC_BTN_PIN) == 0U);
+#endif
+    if (Audio_ButtonPressedN(&rec_button, rec_raw, AUDIO_BLOCK_FRAMES))
     {
       Audio_RecStart(&recorder[0]);
       Audio_RecStart(&recorder[1]);
@@ -921,15 +1095,53 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       rec_count++;
       led_count = 0;
       rec_frames = 0;
-      HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+      LED_WRITE(GREEN, 0);
+    }
+#if BOARD_HAS_REC_PLAY_BTNS
+    /* Nucleo: the play button replays the last recording. */
+    if (Audio_ButtonPressedN(&play_button, (PLAY_BTN_PORT->IDR & PLAY_BTN_PIN) == 0U, AUDIO_BLOCK_FRAMES)
+        && app_state != APP_RECORDING && recorder[0].len > 0U)
+    {
+      Audio_StartPlayback();
+    }
+#endif
+  }
+  /* Error-mic / reference DC for the ANC measurement, read once. */
+  const int32_t mic_dc[2] = { ain_dc[in_slot[0]], ain_dc[in_slot[1]] };
+  prof_in = DWT->CYCCNT - t_start;
+
+  for (uint32_t f = 0; f < AUDIO_BLOCK_FRAMES; f++)
+  {
+    uint32_t anc_dt_frame = 0;
+    const int32_t *ain = ain_blk[f];
+    int32_t mic[2];
+    int32_t codec_in[2];
+    for (uint32_t ch = 0; ch < 2; ch++)
+    {
+      codec_in[ch] = ain[in_slot[ch]];
+#if MIC_SOURCE_ADC
+      mic[ch] = Audio_FromAdc14(&adc_in[ch], adc_frames[f][ch]);
+      if (track_peaks)
+      {
+        int32_t dev = mic[ch] - mic_dc[ch];
+        uint32_t mag = (dev < 0) ? (uint32_t)(-(int64_t)dev) : (uint32_t)dev;
+        if (mag > stream_peak[ch])
+        {
+          stream_peak[ch] = mag;
+        }
+      }
+#else
+      mic[ch] = codec_in[ch];
+#endif
     }
     int32_t out[2] = { 0, 0 };
+    uint32_t tf1 = DWT->CYCCNT;   /* frame start */
     if (app_state == APP_RECORDING)
     {
       uint8_t second_half = (rec_split_test && rec_frames >= REC_SPLIT_FRAMES) ? 1U : 0U;
       if (rec_frames == REC_SPLIT_FRAMES && rec_split_test)
       {
-        HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        LED_WRITE(RED, 0);
         led_count = 0;
       }
       rec_frames++;
@@ -938,11 +1150,11 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         led_count = 0;
         if (second_half)
         {
-          HAL_GPIO_TogglePin(LED_PORT, LED_BLUE_PIN);
+          LED_TOGGLE(BLUE);
         }
         else
         {
-          HAL_GPIO_TogglePin(LED_PORT, LED_RED_PIN);
+          LED_TOGGLE(RED);
         }
       }
       uint8_t full;
@@ -968,8 +1180,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       if (full)
       {
         /* Recording done: play it back straight away. */
-        HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, GPIO_PIN_RESET);
+        LED_WRITE(RED, 0);
+        LED_WRITE(BLUE, 0);
         Audio_StartPlayback();
       }
     }
@@ -980,133 +1192,139 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       if (--play_left == 0U)
       {
         app_state = APP_IDLE;
-        HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+        LED_WRITE(GREEN, 0);
       }
     }
-    else if (audio_mode == 0)
+    else if (mode_blk == 0)
     {
       out[0] = Audio_ClipNext(&clip);
       out[1] = out[0];
     }
-    else if (audio_mode == 1)
+    else if (mode_blk == 1)
     {
       out[0] = mic[0];
       out[1] = mic[1];
     }
-    else if (audio_mode == 3)
+    else if (mode_blk == 3)
     {
       out[0] = tone_enabled ? Audio_ToneNext(&tone) : 0;
       out[1] = out[0];
     }
-    else if (audio_mode == 4)
+    else if (mode_blk == 4)
     {
       if (anc_last_mode != 4)
       {
-        /* Entering the demo: start again from calibration. */
-        Anc_Init(&anc, 48000.0f, ANC_PROBE_LEVEL);
-        anc_meas_have_on = anc_meas_have_off = 0;
-        anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
-        anc.continuous = ANC_CONTINUOUS;
-        Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
-        anc_lp_applied = UINT32_MAX;   /* Anc_Init cleared the low-pass */
+        /* Entering the demo: start again from calibration. The main loop does the set-up
+         * (Anc_Init clears 13 KB, ~100k cycles with newlib-nano's byte-wise memset: four
+         * blocks' worth); until then the speakers stay silent. */
+        anc_ready = 0;
+        anc_setup_req = 1;
       }
-      uint32_t lp_key = anc_lp_hz | (anc_dil << 24);   /* lp <= 20000 < 2^24 */
-      if (lp_key != anc_lp_applied)
+      if (!anc_ready)
       {
-        Anc_SetMaxStride(&anc, lp_key >> 24);
-        Anc_SetLowpass(&anc, 48000.0f, (float)(lp_key & 0xFFFFFFU));
-        anc_lp_applied = lp_key;
-      }
-      Anc_Phase phase_before = anc.phase;
-      uint32_t t_anc = DWT->CYCCNT;
-      float anti = Anc_Process(&anc, (float)mic[0] * (1.0f / 8388608.0f),
-                               (float)mic[1] * (1.0f / 8388608.0f));
-      uint32_t dt = DWT->CYCCNT - t_anc;
-      anc_cycles_last = dt;
-      volatile uint32_t *phase_max = (phase_before == ANC_CALIBRATE) ? &anc_cycles_max_cal
-                                     : (phase_before == ANC_OFF) ? &anc_cycles_max_off : &anc_cycles_max_on;
-      if (dt > *phase_max)
-      {
-        *phase_max = dt;
-      }
-      anc_win_sum += dt;
-      anc_win_count++;
-      if (dt > anc_win_max)
-      {
-        anc_win_max = dt;
-      }
-      /* Live Watch measurement (see anc_reduction_db). */
-      if (anc.phase == ANC_CALIBRATE || anc_meas_enabled != anc.enabled)
-      {
-        /* Calibrating, or mode button pressed: start a fresh window. */
-        anc_meas_acc[0] = anc_meas_acc[1] = 0.0f;
-        anc_meas_out_acc = 0.0f;
-        anc_meas_clip0 = anc.clip_count;
-        anc_meas_n = 0;
-        anc_meas_enabled = anc.enabled;
+        LED_WRITE(BLUE, 0);   /* out[] stays 0 */
       }
       else
       {
-        for (uint32_t ch = 0; ch < 2; ch++)
+        Anc_Phase phase_before = anc.phase;
+        uint32_t t_anc = DWT->CYCCNT;
+        float anti = Anc_Process(&anc, (float)mic[0] * (1.0f / 8388608.0f),
+                                 (float)mic[1] * (1.0f / 8388608.0f));
+        uint32_t dt = DWT->CYCCNT - t_anc;
+        anc_dt_frame = dt;
+        anc_cycles_last = dt;
+        if (phase_before == ANC_CALIBRATE)
         {
-          float v = (float)(mic[ch] - mic_meter[mic_slot[ch]].dc) * (1.0f / 8388608.0f);
-          anc_meas_acc[ch] += v * v;
+          uint32_t em = (mic[1] < 0) ? (uint32_t)(-(int64_t)mic[1]) : (uint32_t)mic[1];
+          if (em > anc_cal_err_peak)
+          {
+            anc_cal_err_peak = em;
+          }
         }
-        anc_meas_out_acc += anti * anti;
-        if (++anc_meas_n == ANC_MEAS_FRAMES)
+        volatile uint32_t *phase_max = (phase_before == ANC_CALIBRATE) ? &anc_cycles_max_cal
+                                       : (phase_before == ANC_OFF) ? &anc_cycles_max_off : &anc_cycles_max_on;
+        if (dt > *phase_max)
         {
-          float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
-          anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
-          anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
-          float xf_ms = 2.0f * anc.xf_energy / (float)anc.w_n;
-          anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
-          anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
+          *phase_max = dt;
+        }
+        anc_win_sum += dt;
+        anc_win_count++;
+        if (dt > anc_win_max)
+        {
+          anc_win_max = dt;
+        }
+        /* Live Watch measurement (see anc_reduction_db). */
+        if (anc.phase == ANC_CALIBRATE || anc_meas_enabled != anc.enabled)
+        {
+          /* Calibrating, or mode button pressed: start a fresh window. */
+          anc_meas_acc[0] = anc_meas_acc[1] = 0.0f;
           anc_meas_out_acc = 0.0f;
           anc_meas_clip0 = anc.clip_count;
-          /* Mean square -> dBFS of a sine with the same power (peak = sqrt(2) * rms). */
-          float db[2];
+          anc_meas_n = 0;
+          anc_meas_enabled = anc.enabled;
+        }
+        else
+        {
           for (uint32_t ch = 0; ch < 2; ch++)
           {
-            float ms = 2.0f * anc_meas_acc[ch] / (float)ANC_MEAS_FRAMES;
-            db[ch] = (ms > 1e-14f) ? 10.0f * log10f(ms) : -140.0f;
-            anc_meas_acc[ch] = 0.0f;
+            float v = (float)(mic[ch] - mic_dc[ch]) * (1.0f / 8388608.0f);
+            anc_meas_acc[ch] += v * v;
           }
-          anc_meas_n = 0;
-          anc_mic1_db = db[0];
-          anc_mic2_db = db[1];
-          if (anc.enabled && anc.cal_ok)
+          anc_meas_out_acc += anti * anti;
+          if (++anc_meas_n == ANC_MEAS_FRAMES)
           {
-            anc_mic2_on_db = db[1];
-            anc_rel_on_db = db[1] - db[0];
-            anc_meas_have_on = 1;
-          }
-          else
-          {
-            anc_mic2_off_db = db[1];
-            anc_rel_off_db = db[1] - db[0];
-            anc_meas_have_off = 1;
-          }
-          if (anc_meas_have_on && anc_meas_have_off)
-          {
-            anc_reduction_db = anc_mic2_off_db - anc_mic2_on_db;
-            anc_reduction_vs_ref_db = anc_rel_off_db - anc_rel_on_db;
+            float out_ms = 2.0f * anc_meas_out_acc / (float)ANC_MEAS_FRAMES;
+            anc_out_db = (out_ms > 1e-14f) ? 10.0f * log10f(out_ms) : -140.0f;
+            anc_clip_pct = 100.0f * (float)(anc.clip_count - anc_meas_clip0) / (float)ANC_MEAS_FRAMES;
+            float xf_ms = 2.0f * anc.xf_energy / (float)anc.w_n;
+            anc_xf_db = (xf_ms > 1e-14f) ? 10.0f * log10f(xf_ms) : -140.0f;
+            anc_xf_floor_db = 10.0f * log10f(2.0f * anc.xf_floor);
+            anc_meas_out_acc = 0.0f;
+            anc_meas_clip0 = anc.clip_count;
+            /* Mean square -> dBFS of a sine with the same power (peak = sqrt(2) * rms). */
+            float db[2];
+            for (uint32_t ch = 0; ch < 2; ch++)
+            {
+              float ms = 2.0f * anc_meas_acc[ch] / (float)ANC_MEAS_FRAMES;
+              db[ch] = (ms > 1e-14f) ? 10.0f * log10f(ms) : -140.0f;
+              anc_meas_acc[ch] = 0.0f;
+            }
+            anc_meas_n = 0;
+            anc_mic1_db = db[0];
+            anc_mic2_db = db[1];
+            if (anc.enabled && anc.cal_ok)
+            {
+              anc_mic2_on_db = db[1];
+              anc_rel_on_db = db[1] - db[0];
+              anc_meas_have_on = 1;
+            }
+            else
+            {
+              anc_mic2_off_db = db[1];
+              anc_rel_off_db = db[1] - db[0];
+              anc_meas_have_off = 1;
+            }
+            if (anc_meas_have_on && anc_meas_have_off)
+            {
+              anc_reduction_db = anc_mic2_off_db - anc_mic2_on_db;
+              anc_reduction_vs_ref_db = anc_rel_off_db - anc_rel_on_db;
+            }
           }
         }
-      }
 
-      /* Speaker 1 = anti-noise, speaker 2 = noise source. The noise source must be
-       * silent while the speaker 1 -> mic 2 path is learned. */
-      int32_t anti_s = (int32_t)(anti * 8388607.0f);
-      int32_t noise_s = (ANC_PLAY_NOISE && anc_speaker != 2U && anc.phase != ANC_CALIBRATE)
-                        ? Audio_ToneNext(&anc_noise) : 0;
-      out[0] = (anc_speaker == 1U) ? noise_s : anti_s;
-      out[1] = (anc_speaker == 0U) ? noise_s : anti_s;
-      /* Blue LED: ANC actually running (not when calibration was judged untrustworthy,
-       * or while paused with the mode button). */
-      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, (anc.phase == ANC_ON && anc.cal_ok && anc.enabled)
-                                             ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        /* Speaker 1 = anti-noise, speaker 2 = noise source. The noise source must be
+         * silent while the speaker 1 -> mic 2 path is learned. */
+        int32_t anti_s = (int32_t)(anti * 8388607.0f);
+        int32_t noise_s = (ANC_PLAY_NOISE && anc_speaker != 2U && anc.phase != ANC_CALIBRATE)
+                          ? Audio_ToneNext(&anc_noise) : 0;
+        out[0] = (anc_speaker == 1U) ? noise_s : anti_s;
+        out[1] = (anc_speaker == 0U) ? noise_s : anti_s;
+        /* Blue LED: ANC actually running (not when calibration was judged untrustworthy,
+         * or while paused with the mode button). */
+        LED_WRITE(BLUE, anc.phase == ANC_ON && anc.cal_ok && anc.enabled);
+      }   /* anc_ready */
     }
-    else if (audio_mode == 5)
+    else if (mode_blk == 5)
     {
       if (anc_last_mode != 5)
       {
@@ -1117,8 +1335,8 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
       uint32_t which = (spk_frames < SPK_ID_FRAMES) ? 0U : 1U;
       if (spk_frames == 0U || spk_frames == SPK_ID_FRAMES)
       {
-        HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, which == 0U ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, which == 1U ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        LED_WRITE(GREEN, which == 0U);
+        LED_WRITE(BLUE, which == 1U);
         spk_report = (uint8_t)(which + 1U);
       }
       out[which] = Audio_ToneNext(&spk_tone[which]);
@@ -1127,7 +1345,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         spk_frames = 0;
       }
     }
-    else if (audio_mode == 6)
+    else if (mode_blk == 6)
     {
       if (anc_last_mode != 6)
       {
@@ -1157,14 +1375,91 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         xtalk_frames = 0;
       }
     }
-    uint8_t mode_now = (app_state == APP_IDLE) ? audio_mode : 0xFF;
+    else if (mode_blk == 8)
+    {
+      if (anc_last_mode != 8)
+      {
+        /* Entering dual ANC: both loops from calibration, set up by the main loop
+         * (Anc_Init x 2); silent until then. */
+        dual_ready = 0;
+        dual_setup_req = 3U;
+      }
+      if (!dual_ready)
+      {
+        LED_WRITE(BLUE, 0);   /* out[] stays 0 */
+      }
+      else
+      {
+        float anti[2] = { 0.0f, 0.0f };
+        uint32_t t_anc = DWT->CYCCNT;
+        /* One loop calibrates at a time (A first); the others run held silent, as on
+         * the ESP; a loop waiting to calibrate does not run yet. */
+        const uint8_t stage = dual_stage;
+        const uint8_t pending = dual_pending;
+        for (uint32_t i = 0; i < 2U; i++)
+        {
+          if ((pending & (1U << i)) && i != stage)
+          {
+            continue;
+          }
+          const Dual_Cfg *c = &dual_cfg[i];
+          anti[i] = Anc_Process(&anc_dual[i], (float)ain[c->ref] * (1.0f / 8388608.0f),
+                                (float)ain[c->err] * (1.0f / 8388608.0f));
+        }
+        uint32_t dt = DWT->CYCCNT - t_anc;   /* both loops together */
+        anc_dt_frame = dt;
+        anc_cycles_last = dt;
+        if (dt > anc_cycles_max_on)
+        {
+          anc_cycles_max_on = dt;
+        }
+        anc_win_sum += dt;
+        anc_win_count++;
+        if (dt > anc_win_max)
+        {
+          anc_win_max = dt;
+        }
+        if (stage != DUAL_RUN && anc_dual[stage].phase != ANC_CALIBRATE)
+        {
+          /* That loop is done: the next one waiting, or all run. */
+          uint8_t left = (uint8_t)(pending & ~(1U << stage));
+          uint8_t next = (left & 1U) ? 0U : (left & 2U) ? 1U : DUAL_RUN;
+          dual_pending = left;
+          dual_stage = next;
+          if (next == DUAL_RUN)
+          {
+            dual_apply_enabled();
+          }
+          else
+          {
+            anc_dual[1U - next].enabled = 0;   /* silent while the next one learns its path */
+          }
+        }
+        out[dual_cfg[0].spk] = (int32_t)(anti[0] * 8388607.0f);
+        out[dual_cfg[1].spk] = (int32_t)(anti[1] * 8388607.0f);
+        /* Blue LED: at least one loop actually running. */
+        uint8_t running = 0;
+        for (uint32_t i = 0; i < 2U; i++)
+        {
+          const Anc *a = &anc_dual[i];
+          running |= (a->phase == ANC_ON && a->cal_ok && a->enabled) ? 1U : 0U;
+        }
+        LED_WRITE(BLUE, running);
+      }
+    }
+    uint8_t mode_now = (app_state == APP_IDLE) ? mode_blk : 0xFF;
     if (anc_last_mode == 5 && mode_now != 5)
     {
       /* Leaving the speaker test: its LEDs off. */
-      HAL_GPIO_WritePin(LED_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(LED_PORT, LED_BLUE_PIN, GPIO_PIN_RESET);
+      LED_WRITE(GREEN, 0);
+      LED_WRITE(BLUE, 0);
+    }
+    if (anc_last_mode == 8 && mode_now != 8)
+    {
+      LED_WRITE(BLUE, 0);
     }
     anc_last_mode = mode_now;
+    uint32_t tf2 = DWT->CYCCNT;   /* mode logic (and Anc_Process) done */
     tx[2 * f] = Audio_ToSai24(out[0]);
     tx[2 * f + 1] = Audio_ToSai24(out[1]);
 
@@ -1172,12 +1467,18 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (++stream_frames >= MIC_STREAM_FRAMES)
     {
       mic_report[0] = stream_peak[0];
-      mic_report_anc = (audio_mode == 4 && app_state == APP_IDLE)
-                         ? ((anc.phase == ANC_ON && !anc.enabled) ? (uint8_t)ANC_OFF : (uint8_t)anc.phase)
+      mic_report_anc = (mode_blk == 4 && app_state == APP_IDLE)
+                         ? (!anc_ready ? (uint8_t)ANC_CALIBRATE   /* being set up */
+                            : (anc.phase == ANC_ON && !anc.enabled) ? (uint8_t)ANC_OFF : (uint8_t)anc.phase)
                          : 0xFFU;
       mic_report[1] = stream_peak[1];
       mic_report[2] = stream_peak[2];
       mic_report[3] = stream_peak[3];
+      for (uint32_t i = 0; i < 4U; i++)
+      {
+        mic4_report[i] = mic4_peak[i];
+        mic4_peak[i] = 0;
+      }
       mic_report_ready = 1;
       for (uint32_t i = 0; i < 4U; i++)
       {
@@ -1190,23 +1491,46 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     {
       spec_collecting = 0;
     }
+    uint32_t tf3 = DWT->CYCCNT;   /* outputs and streams done */
+    prof_mode += (tf2 - tf1) - anc_dt_frame;
+    prof_anc += anc_dt_frame;
+    prof_out += tf3 - tf2;
   }
+  audio_prof[0] += prof_in;
+  audio_prof[1] += prof_mode;
+  audio_prof[2] += prof_anc;
+  audio_prof[3] += prof_out;
 
   if (SAI1_Block_B->SR & SAI_xSR_OVRUDR)
   {
     audio_tx_underruns++;
     __HAL_SAI_CLEAR_FLAG(&hsai_BlockB1, SAI_FLAG_OVRUDR);
   }
+  if (SAI1_Block_A->SR & SAI_xSR_OVRUDR)
+  {
+    audio_rx_overruns++;
+    __HAL_SAI_CLEAR_FLAG(&hsai_BlockA1, SAI_FLAG_OVRUDR);
+  }
   audio_frames += AUDIO_BLOCK_FRAMES;
   audio_blocks++;
   uint32_t cycles = DWT->CYCCNT - t_start;
-  if (cycles > AUDIO_BLOCK_FRAMES * 3333U)
+  if (cycles > AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES)
   {
     audio_overruns++;
   }
   if (cycles > audio_isr_max_cycles)
   {
     audio_isr_max_cycles = cycles;
+  }
+  if (cycles > audio_win_max_cycles)
+  {
+    audio_win_max_cycles = cycles;
+  }
+  audio_load_sum += cycles;
+  audio_load_n++;
+  if (cycles > audio_load_max)
+  {
+    audio_load_max = cycles;
   }
 }
 
@@ -1239,6 +1563,548 @@ void GPDMA1_Channel1_IRQHandler(void)
   {
     GPDMA1_Channel1->CFCR = DMA_CFCR_TCF;
     Audio_ProcessBlock(&audio_rx_buf[AUDIO_RX_WORDS / 2U], &audio_tx_buf[AUDIO_BUF_WORDS / 2U]);
+  }
+}
+/* All LEDs as outputs, off. Enables the GPIO clocks itself, so Error_Handler() can use
+ * it at any point of start-up. */
+static void Board_LedInit(void)
+{
+  static GPIO_TypeDef *const ports[] = { LED_RED_PORT, LED_GREEN_PORT, LED_YELLOW_PORT, LED_BLUE_PORT };
+  static const uint16_t pins[] = { LED_RED_PIN, LED_GREEN_PIN, LED_YELLOW_PIN, LED_BLUE_PIN };
+  GPIO_InitTypeDef gpio = {0};
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOG_CLK_ENABLE();
+  gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  for (uint32_t i = 0; i < 4U; i++)
+  {
+    if (ports[i] != NULL)
+    {
+      HAL_GPIO_WritePin(ports[i], pins[i], GPIO_PIN_RESET);
+      gpio.Pin = pins[i];
+      HAL_GPIO_Init(ports[i], &gpio);
+    }
+  }
+}
+
+/* Log lines in the ESP log format, "<I|W|E> (<ms>) <tag>: <text>", which the PC tools
+ * pass through (sweep_capture.py also watches for "W (" / "E ("). Main loop only. Lines
+ * are appended to log_buf and sent from the main loop once the UART is free; if the PC
+ * is not reading and the buffer is full, newer lines are dropped (log_dropped).
+ * printf here is newlib-nano without float support: print tenths with TENTHS(). */
+static uint8_t log_buf[1024];
+static size_t log_len;
+volatile uint32_t log_dropped;
+
+static void app_log(char level, const char *tag, const char *fmt, ...)
+{
+  char msg[200];
+  int n = snprintf(msg, sizeof(msg), "%c (%lu) %s: ", level, (unsigned long)HAL_GetTick(), tag);
+  size_t room = sizeof(msg) - (size_t)n - 2U;   /* keep 2 for "\r\n" */
+  va_list ap;
+  va_start(ap, fmt);
+  int m = vsnprintf(&msg[n], room, fmt, ap);
+  va_end(ap);
+  if (m < 0)
+  {
+    m = 0;
+  }
+  else if ((size_t)m >= room)
+  {
+    m = (int)room - 1;                          /* truncated */
+  }
+  n += m;
+  msg[n++] = '\r';
+  msg[n++] = '\n';
+  if (log_len + (size_t)n <= sizeof(log_buf))
+  {
+    memcpy(&log_buf[log_len], msg, (size_t)n);
+    log_len += (size_t)n;
+  }
+  else
+  {
+    log_dropped++;
+  }
+}
+
+/* A value in tenths as "%s%lu.%lu" arguments: sign, whole part, tenths. */
+#define TENTHS(v) ((v) < 0.0f ? "-" : ""), (unsigned long)(lroundf(fabsf(v) * 10.0f) / 10), \
+                  (unsigned long)(lroundf(fabsf(v) * 10.0f) % 10)
+
+/* Serial commands, a first subset of esp_anc's handle_command() (same syntax, so its
+ * tools work): "0".."7" = audio_mode, "s0".."s3" = stream_mode. */
+
+/* Dual ANC state for the logs: overall, and why each loop is or is not playing. */
+static void log_dual_state(const char *what)
+{
+  const char *st[2];
+  const char *src[2];
+  for (uint32_t i = 0; i < 2U; i++)
+  {
+    const Anc *a = &anc_dual[i];
+    st[i] = !a->cal_ok ? "kept off by calibration"
+            : !dual_loop_on[i] ? "switched off (a A / a B)"
+            : dual_enabled ? "on" : "paused";
+    src[i] = (dual_from_saved & (1U << i)) ? " (saved calibration)" : "";
+  }
+  app_log('I', "main", "%s: dual ANC %s. A (right): %s%s; B (left): %s%s", what,
+          dual_enabled ? "on" : "paused", st[0], src[0], st[1], src[1]);
+}
+
+/* The calibration a loop starts from: the one saved in flash, else the built-in one
+ * (cal_builtin_<board>.c), else NULL (it calibrates). *builtin says which. */
+static const Anc_Cal *kept_cal(uint32_t slot, uint8_t *builtin)
+{
+  const Anc_Cal *c = CalStore_Get(slot, NULL);
+  *builtin = 0;
+  if (c == NULL)
+  {
+    c = CalStore_Builtin(slot);
+    *builtin = (c != NULL);
+  }
+  return c;
+}
+
+/* "Using the saved calibration" line for a loop. */
+static void log_saved_use(char name, const Anc_Cal *c, uint8_t builtin)
+{
+  app_log('I', "anc", "ANC %c (%s): using the %s calibration (SNR %s%lu.%lu dB, residual "
+          "%s%lu.%lu dB, delay %lu samples). \"%s\" calibrates again",
+          name, (name == 'A') ? "right" : "left", builtin ? "built-in" : "saved",
+          TENTHS(c->snr_db), TENTHS(c->residual_db), (unsigned long)c->path_delay,
+          (audio_mode != 8) ? "cal" : (name == 'A') ? "cal A" : "cal B");
+}
+
+/* "save": keep loop a's calibration in slot (0 = A, 1 = B). */
+static void save_cal(uint32_t slot, const Anc *a)
+{
+  static Anc_Cal c;
+  char name = (slot == 0U) ? 'A' : 'B';
+  if (!Anc_GetCal(a, &c))
+  {
+    app_log('W', "main", "save %c: nothing to save yet (still calibrating)", name);
+    return;
+  }
+  if (CalStore_Put(slot, &c) != HAL_OK)
+  {
+    app_log('E', "main", "save %c: writing the flash failed", name);
+    return;
+  }
+  app_log('I', "main", "Saved ANC %c (%s): SNR %s%lu.%lu dB, residual %s%lu.%lu dB, delay %lu "
+          "samples%s", name, (slot == 0U) ? "right" : "left", TENTHS(c.snr_db),
+          TENTHS(c.residual_db), (unsigned long)c.path_delay,
+          (c.cal_fail != ANC_CAL_GOOD) ? ". Calibration had kept it off; from the saved copy "
+          "it WILL run" : "");
+}
+
+/* "saved": what is kept. */
+static void log_saved(void)
+{
+  for (uint32_t i = 0; i < CAL_STORE_SLOTS; i++)
+  {
+    uint32_t seq = 0;
+    const Anc_Cal *c = CalStore_Get(i, &seq);
+    const Anc_Cal *b = CalStore_Builtin(i);
+    if (b != NULL)
+    {
+      app_log('I', "main", "Built-in ANC %c (%s): SNR %s%lu.%lu dB, residual %s%lu.%lu dB, delay "
+              "%lu samples%s", (i == 0U) ? 'A' : 'B', (i == 0U) ? "right" : "left",
+              TENTHS(b->snr_db), TENTHS(b->residual_db), (unsigned long)b->path_delay,
+              (c != NULL) ? " (the saved one below is used instead)" : "");
+    }
+    if (c == NULL)
+    {
+      app_log('I', "main", "Saved ANC %c (%s): none, %s", (i == 0U) ? 'A' : 'B',
+              (i == 0U) ? "right" : "left", (b != NULL) ? "the built-in one is used" : "it calibrates");
+    }
+    else
+    {
+      app_log('I', "main", "Saved ANC %c (%s): SNR %s%lu.%lu dB, residual %s%lu.%lu dB, delay "
+              "%lu samples (save #%lu)", (i == 0U) ? 'A' : 'B', (i == 0U) ? "right" : "left",
+              TENTHS(c->snr_db), TENTHS(c->residual_db),
+              (unsigned long)c->path_delay, (unsigned long)seq);
+    }
+  }
+}
+
+/* Share of the path model's energy in its last 32 taps, %: high means the path still
+ * rings at the end of the model (longer than it covers). */
+static uint32_t s_hat_tail_pct(const Anc *a)
+{
+  float all = 0.0f, tail = 0.0f;
+  for (uint32_t k = 0; k < ANC_S_TAPS; k++)
+  {
+    float v = a->s_hat[k] * a->s_hat[k];
+    all += v;
+    if (k >= ANC_S_TAPS - 32U)
+    {
+      tail += v;
+    }
+  }
+  return (all > 0.0f) ? (uint32_t)(100.0f * tail / all + 0.5f) : 0U;
+}
+
+/* "cal export": the saved calibrations as text, for Tests/cal_export.py, which writes
+ * them into Core/Src/cal_builtin_<board>.c. Lines (in the log):
+ *   CALX,<A|B>,<byte offset>,<base64 of up to CALX_CHUNK bytes of Anc_Cal>
+ *   CALX,<A|B>,end,<bytes>,<CRC-32, hex>
+ *   CALX,done
+ * Sent a line at a time by the main loop, when the log buffer is empty. */
+#define CALX_CHUNK 96U
+static uint8_t calx_mask;     /* slots still to send */
+static uint32_t calx_off;
+
+static size_t base64(char *dst, const uint8_t *src, size_t n)
+{
+  static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3U)
+  {
+    uint32_t v = (uint32_t)src[i] << 16;
+    if (i + 1U < n) v |= (uint32_t)src[i + 1U] << 8;
+    if (i + 2U < n) v |= src[i + 2U];
+    dst[o++] = tab[(v >> 18) & 63U];
+    dst[o++] = tab[(v >> 12) & 63U];
+    dst[o++] = (i + 1U < n) ? tab[(v >> 6) & 63U] : '=';
+    dst[o++] = (i + 2U < n) ? tab[v & 63U] : '=';
+  }
+  dst[o] = '\0';
+  return o;
+}
+
+static void calx_pump(void)
+{
+  if (calx_mask == 0U || log_len != 0U)
+  {
+    return;
+  }
+  uint32_t slot = (calx_mask & 1U) ? 0U : 1U;
+  char name = (slot == 0U) ? 'A' : 'B';
+  const Anc_Cal *c = CalStore_Get(slot, NULL);
+  if (c == NULL)
+  {
+    calx_mask &= (uint8_t)~(1U << slot);   /* forgotten meanwhile */
+    calx_off = 0;
+  }
+  else if (calx_off < sizeof(Anc_Cal))
+  {
+    static char b64[4U * ((CALX_CHUNK + 2U) / 3U) + 1U];
+    uint32_t n = sizeof(Anc_Cal) - calx_off;
+    if (n > CALX_CHUNK)
+    {
+      n = CALX_CHUNK;
+    }
+    base64(b64, (const uint8_t *)c + calx_off, n);
+    app_log('I', "cal", "CALX,%c,%lu,%s", name, (unsigned long)calx_off, b64);
+    calx_off += n;
+    return;
+  }
+  else
+  {
+    app_log('I', "cal", "CALX,%c,end,%lu,%08lx", name, (unsigned long)sizeof(Anc_Cal),
+            (unsigned long)CalStore_Crc32(c, sizeof(Anc_Cal)));
+    calx_mask &= (uint8_t)~(1U << slot);
+    calx_off = 0;
+  }
+  if (calx_mask == 0U)
+  {
+    app_log('I', "cal", "CALX,done");
+  }
+}
+
+/* Calibration verdict for the logs. */
+static const char *cal_verdict(const Anc *a)
+{
+  return a->cal_ok ? "ANC on"
+         : (a->cal_fail == ANC_CAL_SNR_LOW) ? "ANC KEPT OFF: SNR too low"
+         : (a->cal_fail == ANC_CAL_DELAY_LONG) ? "ANC KEPT OFF: path too long"
+         : "ANC KEPT OFF: residual too high (moved during calibration? send 7, then 4 or 8)";
+}
+
+static void handle_command(const char *line)
+{
+  while (*line == ' ')
+  {
+    line++;
+  }
+  size_t len = strlen(line);
+  while (len > 0U && line[len - 1U] == ' ')
+  {
+    len--;
+  }
+  if (len == 1U && line[0] >= '0' && line[0] <= '8')
+  {
+    audio_mode = (uint8_t)(line[0] - '0');
+    app_log('I', "main", "audio_mode = %u", audio_mode);
+  }
+  else if (len == 1U && line[0] == 'a')
+  {
+    /* Pause / resume ANC, as the mode button (B1). */
+    if (audio_mode == 4 && anc_ready && anc.phase != ANC_CALIBRATE)
+    {
+      anc.enabled = !anc.enabled;
+      app_log('I', "main", "ANC %s", anc.enabled ? "on" : "paused");
+    }
+    else if (audio_mode == 8 && dual_ready && dual_stage == DUAL_RUN)
+    {
+      __disable_irq();
+      dual_enabled = !dual_enabled;
+      dual_apply_enabled();
+      __enable_irq();
+      log_dual_state("a");
+    }
+    else
+    {
+      app_log('W', "main", "a: only in mode 4 or 8, after calibration");
+    }
+  }
+  else if (len == 3U && line[0] == 'a' && line[1] == ' ' && (line[2] == 'A' || line[2] == 'B'))
+  {
+    /* One dual loop on / off (W is kept, as for the button). */
+    uint32_t i = (line[2] == 'A') ? 0U : 1U;
+    if (audio_mode != 8)
+    {
+      app_log('W', "main", "a A / a B: only in dual ANC (mode 8)");
+    }
+    else
+    {
+      __disable_irq();
+      dual_loop_on[i] = !dual_loop_on[i];
+      if (dual_ready && dual_stage == DUAL_RUN)
+      {
+        dual_apply_enabled();
+      }
+      __enable_irq();
+      app_log('I', "main", "ANC %c %s%s (A %s, B %s)", dual_cfg[i].name,
+              dual_loop_on[i] ? "on" : "off",
+              (dual_stage == DUAL_RUN) ? "" : ", from the end of calibration",
+              dual_loop_on[0] ? "on" : "off", dual_loop_on[1] ? "on" : "off");
+    }
+  }
+  else if (len == 2U && line[0] == 's' && line[1] >= '0' && line[1] <= '3')
+  {
+    stream_mode = (uint8_t)(line[1] - '0');
+    if (stream_mode != 0U)
+    {
+      uart_test_periodic = 0;
+    }
+    app_log('I', "main", "stream_mode = %u", stream_mode);
+  }
+  else if (len == 10U && memcmp(line, "cal export", 10) == 0)
+  {
+    calx_mask = 0;
+    calx_off = 0;
+    for (uint32_t i = 0; i < CAL_STORE_SLOTS; i++)
+    {
+      if (CalStore_Get(i, NULL) != NULL)
+      {
+        calx_mask |= (uint8_t)(1U << i);
+      }
+    }
+    if (calx_mask == 0U)
+    {
+      app_log('W', "main", "cal export: nothing saved (\"save\" first)");
+      app_log('I', "cal", "CALX,done");
+    }
+  }
+  else if (len >= 3U && memcmp(line, "cal", 3) == 0
+           && (len == 3U || (len == 5U && line[3] == ' ' && (line[4] == 'A' || line[4] == 'B'))))
+  {
+    /* "cal": calibrate afresh (mode 4: its loop; mode 8: both); "cal A" / "cal B": one
+     * loop of mode 8, the other keeps its model and is silent meanwhile. */
+    uint8_t which = (len == 3U) ? 3U : (line[4] == 'A') ? 1U : 2U;
+    if (audio_mode == 4 && len == 3U)
+    {
+      anc_force_cal = 1;
+      anc_setup_req = 1;
+    }
+    else if (audio_mode == 8)
+    {
+      __disable_irq();
+      dual_force_cal |= which;
+      dual_setup_req |= which;
+      __enable_irq();
+    }
+    else
+    {
+      app_log('W', "main", "cal: in mode 4, or mode 8 (cal, cal A, cal B)");
+    }
+  }
+  else if (len >= 4U && memcmp(line, "save", 4) == 0
+           && (len == 4U || (len == 6U && line[4] == ' ' && (line[5] == 'A' || line[5] == 'B'))))
+  {
+    /* "save": keep the current calibration(s) for the next start; "save A" / "save B":
+     * one loop of mode 8. Mode 4 saves its ear's loop (side A or B). */
+    if (audio_mode == 4 && len == 4U && anc_ready)
+    {
+      save_cal(anc_side, &anc);
+    }
+    else if (audio_mode == 8 && dual_ready)
+    {
+      for (uint32_t i = 0; i < 2U; i++)
+      {
+        if (len == 4U || line[5] == dual_cfg[i].name)
+        {
+          save_cal(i, &anc_dual[i]);
+        }
+      }
+    }
+    else
+    {
+      app_log('W', "main", "save: in mode 4, or mode 8 (save, save A, save B)");
+    }
+  }
+  else if (len >= 6U && memcmp(line, "forget", 6) == 0
+           && (len == 6U || (len == 8U && line[6] == ' ' && (line[7] == 'A' || line[7] == 'B'))))
+  {
+    /* "forget": drop the saved calibrations (both, or one); the next start calibrates. */
+    for (uint32_t i = 0; i < CAL_STORE_SLOTS; i++)
+    {
+      if (len == 6U || line[7] == dual_cfg[i].name)
+      {
+        if (CalStore_Put(i, NULL) != HAL_OK)
+        {
+          app_log('E', "main", "forget %c: writing the flash failed", dual_cfg[i].name);
+        }
+        else
+        {
+          app_log('I', "main", "Forgot the saved ANC %c; it calibrates next time", dual_cfg[i].name);
+        }
+      }
+    }
+  }
+  else if (len >= 5U && memcmp(line, "probe", 5) == 0)
+  {
+    /* "probe [A|B] <percent>": calibration hiss level for both ears or one, used from the
+     * next calibration ("cal"); "probe" shows it. */
+    uint32_t mask = 3U;
+    size_t pos = 5U;
+    uint8_t ok = 1;
+    long pct = -1;
+    if (len > 5U)
+    {
+      ok = (line[5] == ' ');
+      pos = 6U;
+      if (ok && len >= 8U && (line[6] == 'A' || line[6] == 'B') && line[7] == ' ')
+      {
+        mask = (line[6] == 'A') ? 1U : 2U;
+        pos = 8U;
+      }
+      char arg[8];
+      size_t an = len - pos;
+      if (ok && an > 0U && an < sizeof(arg))
+      {
+        char *end;
+        memcpy(arg, &line[pos], an);
+        arg[an] = '\0';
+        pct = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0')
+        {
+          pct = -1;
+        }
+      }
+      ok = ok && pct >= 1 && pct <= (long)ANC_PROBE_MAX_PCT;
+    }
+    if (!ok)
+    {
+      app_log('W', "main", "probe: give a level 1-%u %% of full scale, for both ears or one: "
+              "\"probe 20\", \"probe A 20\" (default 10)", (unsigned)ANC_PROBE_MAX_PCT);
+    }
+    else
+    {
+      for (uint32_t i = 0; i < 2U && pct > 0; i++)
+      {
+        if (mask & (1U << i))
+        {
+          anc_probe_pct[i] = (uint8_t)pct;
+        }
+      }
+      app_log('I', "main", "Calibration hiss: A %u %%, B %u %% of full scale%s",
+              (unsigned)anc_probe_pct[0], (unsigned)anc_probe_pct[1],
+              (pct > 0) ? " (from the next \"cal\")" : "");
+    }
+  }
+  else if (len >= 4U && memcmp(line, "side", 4) == 0
+           && (len == 4U || (len == 6U && line[4] == ' ' && (line[5] == 'A' || line[5] == 'B'))))
+  {
+    /* "side A" / "side B": which ear mode 4 runs; it restarts on that ear (its saved
+     * calibration, or a new one). "side" shows it. */
+    if (len == 6U)
+    {
+      anc_side_req = (line[5] == 'A') ? 0U : 1U;
+      if (audio_mode == 4)
+      {
+        anc_setup_req = 1;
+      }
+    }
+    const Dual_Cfg *sc = &dual_cfg[anc_side_req];
+    app_log('I', "main", "Mode 4 ear: %c (%s: ref AIN%u, err AIN%u, codec %s)%s", sc->name,
+            sc->side, (unsigned)sc->ref, (unsigned)sc->err, sc->spk ? "R" : "L",
+            (len == 6U && audio_mode == 4) ? ", restarting" : "");
+  }
+  else if (len == 5U && memcmp(line, "saved", 5) == 0)
+  {
+    log_saved();
+  }
+  else if (len >= 2U && line[0] == 'l' && line[1] == 'p' && (len == 2U || line[2] == ' '))
+  {
+    /* "lp <Hz>": ANC frequency limit (reference low-pass), 0 = none; "lp" shows it. As
+     * on the ESP. The main loop applies it to the running loop(s). */
+    if (len > 2U)
+    {
+      char arg[8];
+      size_t an = len - 3U;
+      char *end;
+      long hz = -1;
+      if (an > 0U && an < sizeof(arg))
+      {
+        memcpy(arg, &line[3], an);
+        arg[an] = '\0';
+        hz = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0')
+        {
+          hz = -1;
+        }
+      }
+      if (hz < 0 || hz > 20000)
+      {
+        app_log('W', "main", "lp: give a cutoff in Hz, e.g. \"lp 800\" (0 = no limit)");
+        return;
+      }
+      anc_lp_hz = (uint32_t)hz;
+    }
+    if (anc_lp_hz == 0U)
+    {
+      app_log('I', "main", "ANC frequency limit: off (full band)");
+    }
+    else
+    {
+      app_log('I', "main", "ANC frequency limit: below %lu Hz (-3 dB there, -12 dB/octave above)",
+              (unsigned long)anc_lp_hz);
+    }
+  }
+  else if (len >= 3U && line[0] == 'd' && line[1] == 'i' && line[2] == 'l' && (len == 3U || line[3] == ' '))
+  {
+    /* "dil N": widest tap spacing of the ANC filter, 1..ANC_W_STRIDE_MAX, as on the ESP. */
+    if (len > 3U)
+    {
+      if (len != 5U || line[4] < '1' || line[4] > (char)('0' + ANC_W_STRIDE_MAX))
+      {
+        app_log('W', "main", "dil: give a tap spacing 1-%u, e.g. \"dil 8\" (1 = original filter)",
+                (unsigned)ANC_W_STRIDE_MAX);
+        return;
+      }
+      anc_dil = (uint32_t)(line[4] - '0');
+    }
+    app_log('I', "main", "ANC filter tap spacing: up to %lu (%s); W restarts if the spacing changes",
+            (unsigned long)anc_dil, anc_dil == 1U ? "original 64 adjacent taps" : "dilated, 128 taps");
+  }
+  else if (len != 0U)
+  {
+    app_log('W', "main", "unknown command \"%.*s\" (so far: 0-8 = mode, s0-s3 = stream, a, a A, a B, lp, dil, cal, cal export, save, forget, saved, side, probe)",
+            (int)len, line);
   }
 }
 /* USER CODE END 0 */
@@ -1275,10 +2141,14 @@ int main(void)
 #if MIC_SOURCE_ADC
   Audio_ClockForAdc();
 #endif
+#if defined(BOARD_PCB)
   if (Board_AudioClock() != HAL_OK)
   {
     Error_Handler();   /* no 12.288 MHz clock on PH0 */
   }
+#endif
+  /* Nucleo: the SAI clock stays on PLL2 from HSI (PeriphCommonClock_Config) and the
+   * STM32 makes the codec's MCLK on PE2. */
 
   /* USER CODE END SysInit */
 
@@ -1292,19 +2162,27 @@ int main(void)
    * UNCOMMENT THE NEXT LINE to run the test instead of the normal firmware. */
   // CodecTest_Run(&hsai_BlockA1, &hsai_BlockB1, &codec_cfg);
 
+#if defined(BOARD_PCB)
   (void)MX_I2C2_Init;                     /* Nucleo only */
   HAL_GPIO_DeInit(GPIOE, GPIO_PIN_2);     /* MCLK output, not used on the PCB */
   if (Board_I2C1_Init() != HAL_OK)
   {
     Error_Handler();
   }
+#else
+  /* Nucleo: codec on I2C2 (PF1 / PF0). The STM32 generates the codec's MCLK (PE2) only
+   * while SAI1 block A runs, so run it before touching the codec; Audio_Start() stops
+   * and restarts it with the DMA. */
+  MX_I2C2_Init();
+  __HAL_SAI_ENABLE(&hsai_BlockA1);
+#endif
 
   /* Bus scan: results in i2c_found_addrs / i2c_found_count / adau1372_addr. */
   i2c_found_count = 0;
   adau1372_addr = 0;
   for (uint8_t addr = 0x08; addr < 0x78; addr++)
   {
-    if (HAL_I2C_IsDeviceReady(&hi2c1, addr << 1, 2, 10) == HAL_OK)
+    if (HAL_I2C_IsDeviceReady(CODEC_I2C, addr << 1, 2, 10) == HAL_OK)
     {
       i2c_found_addrs[i2c_found_count++] = addr;
       if (addr >= ADAU1372_ADDR_FIRST && addr <= ADAU1372_ADDR_LAST && adau1372_addr == 0)
@@ -1322,6 +2200,7 @@ int main(void)
 
   /* UART to the PC (ST-LINK virtual COM port). Audio still runs if this fails. */
   uart_comm_init();
+  uart_set_line_handler(handle_command);
   if (stream_mode != 0)
   {
     uart_test_periodic = 0;
@@ -1334,6 +2213,8 @@ int main(void)
   DCB->DEMCR |= DCB_DEMCR_TRCENA_Msk;
   DWT->CYCCNT = 0;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  /* Instruction cache hit / miss counters, for the LOAD line. */
+  ICACHE->CR |= ICACHE_CR_HITMEN | ICACHE_CR_MISSMEN | ICACHE_CR_HITMRST | ICACHE_CR_MISSMRST;
 
   uint8_t last_vol = 0xFF;
 
@@ -1341,11 +2222,22 @@ int main(void)
   {
     GPIO_InitTypeDef gpio = {0};
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOG_CLK_ENABLE();   /* Nucleo red LED (PG2; VddIO2 is on) */
     gpio.Mode = GPIO_MODE_INPUT;
     gpio.Pull = GPIO_NOPULL;
+#if defined(POWER_BTN_PORT)
     gpio.Pin = POWER_BTN_PIN;
     HAL_GPIO_Init(POWER_BTN_PORT, &gpio);
+#endif
+#if BOARD_HAS_REC_PLAY_BTNS
+    gpio.Pull = GPIO_PULLUP;        /* record / play buttons connect to GND */
+    gpio.Pin = REC_BTN_PIN;
+    HAL_GPIO_Init(REC_BTN_PORT, &gpio);
+    gpio.Pin = PLAY_BTN_PIN;
+    HAL_GPIO_Init(PLAY_BTN_PORT, &gpio);
+#endif
     /* Mode button: works with either polarity, as "different from start-up". If nothing
      * on the board holds the pin (it follows the internal pull-down, then the pull-up),
      * the pull-up stays on and the button must connect to GND. */
@@ -1365,13 +2257,8 @@ int main(void)
     }
     mode_btn_idle = with_up;
 
-    HAL_GPIO_WritePin(LED_PORT, LED_RED_PIN | LED_GREEN_PIN | LED_YELLOW_PIN | LED_BLUE_PIN,
-                      GPIO_PIN_RESET);
-    gpio.Mode = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    gpio.Pin = LED_RED_PIN | LED_GREEN_PIN | LED_YELLOW_PIN | LED_BLUE_PIN;
-    HAL_GPIO_Init(LED_PORT, &gpio);
+    Board_LedInit();
+    log_saved();   /* which loops start without calibrating */
   }
 
 #if MIC_SOURCE_ADC
@@ -1399,6 +2286,127 @@ int main(void)
     /* Audio runs in the SAI DMA interrupt; this loop does the slow work, and nothing
      * here can make the audio late. */
     uart_comm_poll();
+
+    /* ANC set-up, out of the audio interrupt (see anc_ready). */
+    {
+      uint32_t lp_key = anc_lp_hz | (anc_dil << 24);   /* lp <= 20000 < 2^24 */
+      if (anc_setup_req || (anc_ready && lp_key != anc_lp_applied))
+      {
+        anc_ready = 0;
+        __DMB();
+        if (anc_setup_req)
+        {
+          anc_setup_req = 0;   /* cleared first: a new request during this set-up is kept */
+          Anc_Init(&anc, 48000.0f, 0.01f * (float)anc_probe_pct[anc_side_req]);
+          anc_meas_have_on = anc_meas_have_off = 0;
+          anc_meas_enabled = 0;
+          anc_reduction_db = anc_reduction_vs_ref_db = 0.0f;
+          anc.continuous = ANC_CONTINUOUS;
+          Audio_ToneSet(&anc_noise, ANC_HZ, 48000.0f, ANC_NOISE_LEVEL);
+          /* Start from the saved calibration if there is one (and "cal" did not ask for
+           * a new one). */
+          /* This ear's mics and speaker (as mode 8's loop A or B). */
+          anc_side = anc_side_req;
+          const Dual_Cfg *sc = &dual_cfg[anc_side];
+          mode4_slot[0] = sc->ref;
+          mode4_slot[1] = sc->err;
+          anc_speaker = sc->spk;
+          uint8_t builtin = 0;
+          const Anc_Cal *kept = anc_force_cal ? NULL : kept_cal(anc_side, &builtin);
+          anc_force_cal = 0;
+          anc_cal_err_peak = 0;
+          anc_from_saved = (kept != NULL) && Anc_LoadCal(&anc, kept);
+          if (anc_from_saved)
+          {
+            log_saved_use(sc->name, kept, builtin);
+          }
+          else
+          {
+            app_log('I', "anc", "ANC %c (%s: ref AIN%u, err AIN%u, codec %s) alone: calibrating "
+                    "(3.5 s, hiss at %u %% of full scale), keep quiet and still. \"save\" keeps "
+                    "a calibration you like", sc->name, sc->side, (unsigned)sc->ref,
+                    (unsigned)sc->err, sc->spk ? "R" : "L", (unsigned)anc_probe_pct[anc_side]);
+          }
+        }
+        Anc_SetMaxStride(&anc, lp_key >> 24);
+        Anc_SetLowpass(&anc, 48000.0f, (float)(lp_key & 0xFFFFFFU));
+        anc_lp_applied = lp_key;
+        __DMB();
+        anc_ready = 1;
+      }
+    }
+
+    /* Dual ANC set-up, likewise (see dual_ready). */
+    {
+      uint32_t lp_key = anc_lp_hz | (anc_dil << 24);
+      if (dual_setup_req || (dual_ready && lp_key != dual_lp_applied))
+      {
+        dual_ready = 0;
+        __DMB();
+        __disable_irq();
+        uint8_t req = dual_setup_req, force = dual_force_cal;
+        dual_setup_req = 0;
+        dual_force_cal = 0;
+        __enable_irq();
+        if (req != 0U)
+        {
+          uint8_t pend = (uint8_t)(dual_pending & ~req);
+          for (uint32_t i = 0; i < 2U; i++)
+          {
+            if (!(req & (1U << i)))
+            {
+              continue;
+            }
+            Anc_Init(&anc_dual[i], 48000.0f, 0.01f * (float)anc_probe_pct[i]);
+            anc_dual[i].continuous = 1;
+            uint8_t builtin = 0;
+            const Anc_Cal *kept = (force & (1U << i)) ? NULL : kept_cal(i, &builtin);
+            if (kept != NULL && Anc_LoadCal(&anc_dual[i], kept))
+            {
+              dual_from_saved |= (uint8_t)(1U << i);
+              log_saved_use(dual_cfg[i].name, kept, builtin);
+            }
+            else
+            {
+              dual_from_saved &= (uint8_t)~(1U << i);
+              pend |= (uint8_t)(1U << i);
+            }
+          }
+          if (req == 3U)
+          {
+            dual_enabled = 1;   /* entering mode 8 */
+          }
+          dual_pending = pend;
+          dual_stage = (pend & 1U) ? 0U : (pend & 2U) ? 1U : DUAL_RUN;
+          if (dual_stage == DUAL_RUN)
+          {
+            dual_apply_enabled();
+          }
+          else
+          {
+            anc_dual[1U - dual_stage].enabled = 0;   /* silent while the other learns */
+            app_log('I', "anc", "Calibrating %s%s, 3.5 s each: keep quiet and still. "
+                    "\"save\" keeps calibrations you like",
+                    (pend & 1U) ? "A (right)" : "", (pend == 3U) ? ", then B (left)"
+                    : (pend & 2U) ? "B (left)" : "");
+          }
+        }
+        for (uint32_t i = 0; i < 2U; i++)
+        {
+          Anc_SetMaxStride(&anc_dual[i], lp_key >> 24);
+          Anc_SetLowpass(&anc_dual[i], 48000.0f, (float)(lp_key & 0xFFFFFFU));
+        }
+        dual_lp_applied = lp_key;
+        __DMB();
+        dual_ready = 1;
+      }
+    }
+
+    calx_pump();
+    if (log_len != 0U && !uart_tx_busy() && uart_send(log_buf, log_len))
+    {
+      log_len = 0;
+    }
 
     /* DAC volume: -12 dB for mic passthrough to keep feedback down, 0 dB otherwise.
      * Each step above 0x00 is 0.375 dB quieter. Changing it takes ~1 ms of I2C,
@@ -1461,7 +2469,7 @@ int main(void)
     static uint32_t time_last_ms;
     static uint8_t time_msg[48];
     static size_t time_msg_len;
-    if (audio_mode == 4 && HAL_GetTick() - time_last_ms >= 1000U)
+    if ((audio_mode == 4 || audio_mode == 8) && HAL_GetTick() - time_last_ms >= 1000U)
     {
       time_last_ms = HAL_GetTick();
       /* Take and reset the window atomically with respect to the audio interrupt. */
@@ -1470,7 +2478,31 @@ int main(void)
       anc_win_sum = 0;
       anc_win_count = 0;
       anc_win_max = 0;
+      uint32_t lsum = audio_load_sum, ln = audio_load_n, lmax = audio_load_max;
+      audio_load_sum = audio_load_n = audio_load_max = 0;
+      uint32_t prof[4];
+      for (uint32_t i = 0; i < 4U; i++)
+      {
+        prof[i] = audio_prof[i];
+        audio_prof[i] = 0;
+      }
       __enable_irq();
+      /* Whole-block load (everything the audio interrupt does, not only Anc_Process), and
+       * the instruction cache: misses mean code fetched from flash (wait states). The miss
+       * counter saturates at 65535. "LOAD,<block avg>,<block max>,<budget>,<icache
+       * misses per 1000 fetches>,<in>,<mode>,<anc>,<out>" in cycles; the budget is
+       * AUDIO_BLOCK_FRAMES frames; the last four are per-block averages (audio_prof). */
+      uint32_t hits = ICACHE->HMONR, misses = ICACHE->MMONR & 0xFFFFU;
+      ICACHE->CR |= ICACHE_CR_HITMRST | ICACHE_CR_MISSMRST;
+      uint32_t fetches = hits + misses;
+      if (ln != 0U)
+      {
+        app_log('I', "main", "LOAD,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)(lsum / ln),
+                (unsigned long)lmax, (unsigned long)(AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES),
+                (unsigned long)(fetches ? (uint32_t)(((uint64_t)misses * 1000U) / fetches) : 0U),
+                (unsigned long)(prof[0] / ln), (unsigned long)(prof[1] / ln),
+                (unsigned long)(prof[2] / ln), (unsigned long)(prof[3] / ln));
+      }
       if (count != 0U)
       {
         size_t n = 5;
@@ -1520,6 +2552,123 @@ int main(void)
       if (uart_send(msg, n))
       {
         anc.report = 0;
+        /* The details, as in esp_anc. The loop stays silent below 15 dB SNR, when the
+         * path delay is past 112 of the model's 128 taps, or when the residual is above
+         * -10 dB (STM32 addition). */
+        uint32_t d = anc.path_delay;
+        uint32_t us = (d * 1000000U + 24000U) / 48000U;
+        app_log(anc.cal_ok ? 'I' : 'W', "anc",
+                "ANC %c (%s) calibrated: SNR %s%lu.%lu dB, residual %s%lu.%lu dB, %s. Speaker (%s) "
+                "-> error mic delay %lu samples (%lu.%02lu ms; the model covers %u); hiss %u %%, "
+                "error mic peak %lu %% of full scale; model tail (last 32 taps) %lu %% of its energy",
+                dual_cfg[anc_side].name, dual_cfg[anc_side].side, TENTHS(anc.cal_snr_db), TENTHS(anc.cal_residual_db),
+                cal_verdict(&anc),
+                (anc_speaker == 0U) ? "codec L" : (anc_speaker == 1U) ? "codec R" : "both",
+                (unsigned long)d, (unsigned long)(us / 1000U), (unsigned long)((us % 1000U) / 10U),
+                (unsigned)ANC_S_TAPS, (unsigned)anc_probe_pct[anc_side],
+                (unsigned long)(((uint64_t)anc_cal_err_peak * 100U) / 8388608U),
+                (unsigned long)s_hat_tail_pct(&anc));
+      }
+    }
+
+    /* The loop recovered by itself: W ran away and was cleared (resets), or the output
+     * was NaN / out of range and the loop's state was cleared (faults). */
+    {
+      static uint32_t seen_resets, seen_faults;
+      if (anc.resets != seen_resets || anc.faults != seen_faults)
+      {
+        if (audio_mode == 4 && (anc.resets > seen_resets || anc.faults > seen_faults))
+        {
+          app_log('W', "anc", "ANC loop cleared itself: resets %lu, faults %lu",
+                  (unsigned long)anc.resets, (unsigned long)anc.faults);
+        }
+        seen_resets = anc.resets;   /* also catches Anc_Init setting them back to 0 */
+        seen_faults = anc.faults;
+      }
+    }
+
+    /* Mode button (B1) in modes 4 / 8: say what each press did. */
+    if (btn_event != 0U)
+    {
+      uint8_t ev = btn_event;
+      btn_event = 0;
+      if (ev == BTN_EV_IGNORED)
+      {
+        app_log('W', "main", "B1 ignored: ANC is still calibrating");
+      }
+      else if (audio_mode == 8)
+      {
+        log_dual_state("B1");
+      }
+      else
+      {
+        app_log('I', "main", "B1: ANC %s%s", anc.enabled ? "on" : "paused",
+                anc.cal_ok ? "" : " (calibration kept it off: no anti-noise either way)");
+      }
+    }
+
+    /* Dual ANC: each loop's calibration result and self-recovery, as for mode 4. */
+    {
+      static uint8_t was_running;
+      uint8_t running = (audio_mode == 8 && dual_ready && dual_stage == DUAL_RUN);
+      if (running && !was_running)
+      {
+        log_dual_state("Dual ANC running");
+      }
+      was_running = running;
+      static uint32_t dual_seen_resets[2], dual_seen_faults[2];
+      for (uint32_t i = 0; i < 2U; i++)
+      {
+        Anc *a = &anc_dual[i];
+        const Dual_Cfg *c = &dual_cfg[i];
+        if (dual_ready && a->report)
+        {
+          if (a->report_phase == ANC_CALIBRATE)
+          {
+            uint32_t d = a->path_delay;
+            uint32_t us = (d * 1000000U + 24000U) / 48000U;
+            app_log(a->cal_ok ? 'I' : 'W', "anc",
+                    "ANC %c (%s: ref AIN%u, err AIN%u, codec %s) calibrated: SNR %s%lu.%lu dB, "
+                    "residual %s%lu.%lu dB, %s. Delay %lu samples (%lu.%02lu ms; the model "
+                    "covers %u)",
+                    c->name, c->side, (unsigned)c->ref, (unsigned)c->err, c->spk ? "R" : "L",
+                    TENTHS(a->cal_snr_db), TENTHS(a->cal_residual_db), cal_verdict(a),
+                    (unsigned long)d, (unsigned long)(us / 1000U),
+                    (unsigned long)((us % 1000U) / 10U), (unsigned)ANC_S_TAPS);
+          }
+          a->report = 0;   /* the periodic level reports are not used in this mode */
+        }
+        if (a->resets != dual_seen_resets[i] || a->faults != dual_seen_faults[i])
+        {
+          if (audio_mode == 8 && (a->resets > dual_seen_resets[i] || a->faults > dual_seen_faults[i]))
+          {
+            app_log('W', "anc", "ANC %c loop cleared itself: resets %lu, faults %lu", c->name,
+                    (unsigned long)a->resets, (unsigned long)a->faults);
+          }
+          dual_seen_resets[i] = a->resets;
+          dual_seen_faults[i] = a->faults;
+        }
+      }
+    }
+
+    /* Audio stalls as they happen (at most once a second), as in esp_anc:
+     * "AUDIO,stall,<overruns>,<tx underruns>,<rx overruns>,<longest block since the last
+     * line, cycles>". A block has AUDIO_BLOCK_FRAMES x 3333 = 26664 cycles. */
+    {
+      static uint32_t stall_check_ms, last_o, last_u, last_r;
+      if (HAL_GetTick() - stall_check_ms >= 1000U)
+      {
+        stall_check_ms = HAL_GetTick();
+        uint32_t o = audio_overruns, u = audio_tx_underruns, r = audio_rx_overruns;
+        if (o != last_o || u != last_u || r != last_r)
+        {
+          app_log('W', "main", "AUDIO,stall,%lu,%lu,%lu,%lu", (unsigned long)o, (unsigned long)u,
+                  (unsigned long)r, (unsigned long)audio_win_max_cycles);
+          last_o = o;
+          last_u = u;
+          last_r = r;
+        }
+        audio_win_max_cycles = 0;
       }
     }
 
@@ -1593,7 +2742,35 @@ int main(void)
     else if (mic_report_ready)
     {
       mic_report_ready = 0;
-      if (stream_mode == 1)
+      if (stream_mode == 1 && (audio_mode == 5 || audio_mode == 7 || audio_mode == 8)
+          && app_state == APP_IDLE)
+      {
+        /* Four-mic monitor / speaker ID test: all four inputs (Tests/mic4_plot.py). Skipped,
+         * never waited for, if the UART is still busy. */
+        uint8_t msg[64];
+        size_t n = 4;
+        memcpy(msg, "MIC4", 4);
+        for (uint32_t ch = 0; ch < 4U; ch++)
+        {
+          msg[n++] = ',';
+          n += uart_format_uint(&msg[n], mic4_report[ch]);
+        }
+        if (audio_mode == 8)
+        {
+          /* Each loop's state, as on the ESP: 0 = calibrating, 1 = off / paused, 2 = on. */
+          for (uint32_t i = 0; i < 2U; i++)
+          {
+            const Anc *a = &anc_dual[i];
+            msg[n++] = ',';
+            msg[n++] = (!dual_ready || a->phase == ANC_CALIBRATE) ? '0'
+                       : (a->phase == ANC_ON && a->cal_ok && a->enabled) ? '2' : '1';
+          }
+        }
+        msg[n++] = '\r';
+        msg[n++] = '\n';
+        uart_send(msg, n);
+      }
+      else if (stream_mode == 1)
       {
         /* If UART is still busy this report is skipped, never waited for. */
         uint8_t msg[32];
@@ -1748,9 +2925,13 @@ static void SystemPower_Config(void)
   /*
    * Switch to SMPS regulator instead of LDO
    */
-  /* PCB bring-up: the SMPS switch times out on the new PCB, so stay on the LDO. */
-  // if (HAL_PWREx_ConfigSupply(PWR_SMPS_SUPPLY) != HAL_OK)
+  /* PCB bring-up: the SMPS switch times out on the new PCB, so stay on the LDO there.
+   * The Nucleo (-Q part) has the SMPS fitted. */
+#if defined(BOARD_PCB)
   if (HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY) != HAL_OK)
+#else
+  if (HAL_PWREx_ConfigSupply(PWR_SMPS_SUPPLY) != HAL_OK)
+#endif
   {
     Error_Handler();
   }
@@ -1951,9 +3132,17 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  /* Start-up failed (no codec, no clock, ...): the red LED blinks (a few times a second
+   * at 160 MHz, slower if it failed before the clock setup) so it is
+   * not mistaken for a silent UART. In the debugger, the caller is in the call stack. */
   __disable_irq();
+  Board_LedInit();
   while (1)
   {
+    LED_TOGGLE(RED);
+    for (volatile uint32_t i = 0; i < 1600000U; i++)
+    {
+    }
   }
   /* USER CODE END Error_Handler_Debug */
 }

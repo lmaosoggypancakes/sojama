@@ -9,7 +9,20 @@
 
 #define ANC_MU_S_FAST   0.05f    /* first 0.5 s of calibration: S_hat converges in ~0.1 s */
 #define ANC_MU_S        0.005f   /* rest of calibration: smaller steps average out interference */
-#define ANC_MIN_CAL_SNR_DB (-10.0f) /* below this the path model is too noisy to use */
+#define ANC_MIN_CAL_SNR_DB 15.0f  /* below this the path model is too noisy to use: on the
+                                   * board, loops calibrated at -10..+10 dB (speaker unplugged
+                                   * or far from the error mic) added sound and howled; good
+                                   * placements give 20-46 dB */
+/* Largest calibration residual (error mic left unexplained by the path model, dB). The
+ * background the model cannot predict alone sets a floor of about -SNR, so any SNR above
+ * the 15 dB minimum can reach it. Worse means the path changed while it was measured
+ * (device moved or pressed in) or is not linear: on the board, good calibrations gave
+ * -20..-23 dB and a -4.4 dB one made the loop amplify at times. */
+#define ANC_MAX_CAL_RESIDUAL_DB -10.0f
+/* Largest usable speaker -> error mic delay (largest s_hat tap). A peak in the last
+ * samples of the model means the real path is longer than the model (or the model is
+ * noise): its phase is wrong, and the loop howls. Good placements measure 60-90. */
+#define ANC_MAX_PATH_DELAY (ANC_S_TAPS - 16U)
 /* W step (normalized). 0.005 settles in ~0.1-0.5 s in simulation but leaves little
  * margin for a secondary path model that is slightly off on the real setup; 0.001 is
  * slower (~1-2 s) and more forgiving. */
@@ -75,6 +88,7 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->probe_amp = probe_level;
   a->mu_s = ANC_MU_S;
   a->min_cal_snr_db = ANC_MIN_CAL_SNR_DB;
+  a->max_cal_residual_db = ANC_MAX_CAL_RESIDUAL_DB;
   a->mu_w = ANC_MU_W;
   a->leak = ANC_LEAK;
   a->xf_floor = 1e-6f;   /* replaced at the end of calibration */
@@ -95,6 +109,25 @@ void Anc_Init(Anc *a, float fs, float probe_level)
   a->max_stride = ANC_W_STRIDE_MAX;
   a->w_n = ANC_W_TAPS_DENSE;
   a->clip_scale = 1.0f;
+}
+
+uint8_t Anc_GetCal(const Anc *a, Anc_Cal *c)
+{
+  if (a->phase == ANC_CALIBRATE || a->band_busy)
+  {
+    return 0;
+  }
+  memset(c, 0, sizeof(*c));
+  memcpy(c->s_hat, a->s_hat, sizeof(c->s_hat));
+  memcpy(c->f_hat, a->f_hat, sizeof(c->f_hat));
+  c->f_offset = a->f_offset;
+  c->bg_white = a->bg_white;
+  c->snr_db = a->cal_snr_db;
+  c->residual_db = a->cal_residual_db;
+  c->leak_reduction_db = a->leak_reduction_db;
+  c->path_delay = a->path_delay;
+  c->cal_fail = a->cal_fail;
+  return 1;
 }
 
 /* Tap spacing for the current low-pass: the widest (up to max_stride) whose Nyquist
@@ -150,7 +183,9 @@ static void set_band(Anc *a, float e_l, float e_ls)
  * (s_energy), so with the low-pass on, s_energy overstates the xf power ~15-25 dB.
  * Done ANC_BAND_CHUNK iterations per sample (band_step) to keep each sample short. */
 #define ANC_LP_TAIL    384U   /* samples after s_hat for the low-pass to ring out */
-#define ANC_BAND_CHUNK 32U
+#ifndef ANC_BAND_CHUNK
+#define ANC_BAND_CHUNK 32U   /* the STM32 build sets 8 (CMakeLists.txt): its frames are shorter */
+#endif
 static void band_start(Anc *a, uint8_t from_cal)
 {
   a->band_busy = 1;
@@ -337,9 +372,64 @@ ANC_RAMFUNC static const float *feedback_window(const Anc *a)
 
 static float anc_step(Anc *a, float ref, float err);
 
+uint8_t Anc_LoadCal(Anc *a, const Anc_Cal *c)
+{
+  float s_energy = dot(c->s_hat, c->s_hat, ANC_S_TAPS);
+  if (a->phase != ANC_CALIBRATE || a->t != 0U || !(s_energy > 0.0f) || !(s_energy < 1e6f)
+      || !(c->bg_white >= 0.0f) || !(c->bg_white < 1e6f)
+      || c->f_offset < 1U || c->f_offset + ANC_F_TAPS > ANC_S_TAPS)
+  {
+    return 0;   /* not fresh, or not a calibration (NaN, empty, out of range) */
+  }
+  memcpy(a->s_hat, c->s_hat, sizeof(a->s_hat));
+  memcpy(a->f_hat, c->f_hat, sizeof(a->f_hat));
+  a->f_offset = c->f_offset;
+  a->cal_snr_db = c->snr_db;
+  a->cal_residual_db = c->residual_db;
+  a->leak_reduction_db = c->leak_reduction_db;
+  a->path_delay = c->path_delay;
+  a->cal_fail = ANC_CAL_GOOD;
+  a->cal_ok = 1;
+  /* As at the end of calibration, but from the kept white-noise background: the
+   * all-band estimate until band_step has the in-band one for the current low-pass. */
+  a->s_energy = s_energy;
+  a->bg_white = c->bg_white;
+  set_band(a, 1.0f, a->s_energy);
+  band_start(a, 0);
+  next_phase(a, a->continuous ? ANC_ON : ANC_OFF);
+  return 1;
+}
+
+/* A NaN or infinity anywhere in the loop never goes away by itself: it reaches the
+ * output, the output goes into y_hist, the feedback model puts it back into the
+ * reference, and the low-pass and DC blocker states keep it forever, so the loop goes
+ * silent for good. Clear everything that adapts or remembers (W, histories, filter
+ * states, running energies) and carry on; the path models from calibration are kept. */
+static void anc_recover(Anc *a)
+{
+  memset(a->w, 0, sizeof(a->w));
+  memset(a->xl_hist, 0, sizeof(a->xl_hist));
+  memset(a->xf_hist, 0, sizeof(a->xf_hist));
+  memset(a->y_hist, 0, sizeof(a->y_hist));
+  memset(a->u_hist, 0, sizeof(a->u_hist));
+  a->lp_z1 = a->lp_z2 = 0.0f;
+  a->ref_x1 = a->ref_y1 = a->err_x1 = a->err_y1 = a->y_x1 = a->y_y1 = 0.0f;
+  a->xf_energy = a->x_energy = 0.0f;
+  a->clip_scale = 1.0f;
+  a->clip_score = 0;
+  a->faults++;
+}
+
 ANC_RAMFUNC float Anc_Process(Anc *a, float ref, float err)
 {
   float out = anc_step(a, ref, err);
+  /* The output is limited to max_out (calibration: probe_amp), so anything outside
+   * +/-1 is a fault; the comparison is also false for NaN. */
+  if (!(fabsf(out) <= 1.0f))
+  {
+    anc_recover(a);
+    out = 0.0f;
+  }
   /* Every output goes into the history, so the feedback model always sees what was played.
    * It goes through the same DC blocker as the reference: the leakage arrives in the
    * reference DC-blocked, and an unfiltered prediction would leave a low-frequency
@@ -446,7 +536,20 @@ ANC_RAMFUNC static float anc_step(Anc *a, float ref, float err)
       float heard = with_noise - background;
       a->cal_snr_db = (heard > 0.0f && background > 0.0f) ? 10.0f * log10f(heard / background)
                       : (heard > 0.0f ? 60.0f : -60.0f);
-      a->cal_ok = (a->cal_snr_db >= a->min_cal_snr_db);
+      uint32_t peak = 0;
+      for (uint32_t k = 1; k < ANC_S_TAPS; k++)
+      {
+        if (fabsf(a->s_hat[k]) > fabsf(a->s_hat[peak]))
+        {
+          peak = k;
+        }
+      }
+      a->path_delay = peak;
+      a->cal_fail = (a->cal_snr_db < a->min_cal_snr_db) ? ANC_CAL_SNR_LOW
+                    : (peak > ANC_MAX_PATH_DELAY) ? ANC_CAL_DELAY_LONG
+                    : (a->cal_residual_db > a->max_cal_residual_db) ? ANC_CAL_RESIDUAL_HIGH
+                    : ANC_CAL_GOOD;
+      a->cal_ok = (a->cal_fail == ANC_CAL_GOOD);
       /* Step floor: the reference background through s_hat (white-noise estimate),
        * over the band the low-pass passes. */
       float ref_bg = a->quiet_ref_acc / (float)(a->quiet_count ? a->quiet_count : 1U);

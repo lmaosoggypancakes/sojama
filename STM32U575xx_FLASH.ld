@@ -41,7 +41,8 @@ ENTRY(Reset_Handler)
 MEMORY
 {
   RAM	(xrw)	: ORIGIN = 0x20000000,	LENGTH = 768K
-  ROM	(rx)	: ORIGIN = 0x08000000,	LENGTH = 2048K
+  /* The last 8 KB page (0x081FE000) is kept for saved ANC calibrations (cal_store.c). */
+  ROM	(rx)	: ORIGIN = 0x08000000,	LENGTH = 2040K
   SRAM4	(xrw)	: ORIGIN = 0x28000000,	LENGTH = 16K
 }
 /* Highest address of the user mode stack */

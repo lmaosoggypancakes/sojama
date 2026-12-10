@@ -56,12 +56,23 @@ typedef enum
   ANC_ON
 } Anc_Phase;
 
+/* Calibration verdict (Anc.cal_fail). */
+typedef enum
+{
+  ANC_CAL_GOOD = 0,
+  ANC_CAL_SNR_LOW,      /* the error mic barely heard the speaker (cal_snr_db too low) */
+  ANC_CAL_DELAY_LONG,   /* the path is longer than the model (path_delay near its end) */
+  ANC_CAL_RESIDUAL_HIGH /* the model predicts the error mic poorly (cal_residual_db too
+                         * high: the path changed during calibration, or is not linear) */
+} Anc_CalResult;
+
 typedef struct
 {
   /* Settings (Anc_Init). */
   float    probe_amp;     /* calibration white noise peak, fraction of full scale */
   float    mu_s;          /* secondary path identification step (normalized), after the fast start */
   float    min_cal_snr_db; /* below this, the path model is not trusted and ANC stays off */
+  float    max_cal_residual_db; /* above this, likewise */
   float    mu_w;          /* anti-noise filter step (normalized) */
   float    leak;          /* per-sample weight decay; keeps W bounded when it cannot cancel */
   float    max_out;       /* anti-noise limit, fraction of full scale (hearing safety) */
@@ -151,15 +162,48 @@ typedef struct
   float    cal_snr_db;    /* calibration noise vs. the error mic's own background, in dB:
                              how clearly the error mic hears the anti-noise speaker */
   uint8_t  cal_ok;        /* 1 = path model trusted; 0 = ANC stays off (anti-noise silent) */
+  uint8_t  cal_fail;      /* why not: Anc_CalResult */
+  uint32_t path_delay;    /* speaker -> error mic delay found by calibration (largest
+                             s_hat tap), samples */
   uint32_t cycles;        /* completed OFF+ON cycles */
   uint32_t clip_score;    /* +4 per anti-noise sample at the output limit, -1 per other */
   uint32_t resets;        /* times W was cleared because it ran away (debugger) */
+  uint32_t faults;        /* times the output was not a number or out of range and the
+                             loop's filters and histories were cleared (see Anc_Process) */
   uint32_t clip_count;    /* anti-noise samples that hit max_out (running total) */
   uint8_t  report;        /* set when a period's level has just been measured */
   Anc_Phase report_phase; /* which period that was (ANC_CALIBRATE, ANC_OFF or ANC_ON) */
 } Anc;
 
 void Anc_Init(Anc *a, float fs, float probe_level);
+
+/* A calibration result, to keep (e.g. in flash) and reuse instead of calibrating on every
+ * start: the speaker -> error mic model and what the step normalization needs. The
+ * settings in force when it was measured (lp, dil) do not have to match at reuse. */
+typedef struct
+{
+  float    s_hat[ANC_S_TAPS];
+  float    f_hat[ANC_F_TAPS];
+  uint32_t f_offset;
+  float    bg_white;      /* reference background as white-noise power (see Anc.bg_white) */
+  /* For the record (shown when it is reused): */
+  float    snr_db;
+  float    residual_db;
+  float    leak_reduction_db;
+  uint32_t path_delay;
+  uint8_t  cal_fail;      /* Anc_CalResult when it was measured */
+  uint8_t  pad[3];
+} Anc_Cal;
+
+/* Copy a's calibration into c. Returns 1, or 0 if a has none finished yet (still
+ * calibrating, or the in-band step terms still being worked out, a few ms after). */
+uint8_t Anc_GetCal(const Anc *a, Anc_Cal *c);
+
+/* Use c instead of calibrating: call right after Anc_Init (before or after
+ * Anc_SetLowpass / Anc_SetMaxStride). The loop goes straight to ANC_ON (ANC_OFF when not
+ * continuous) with W at zero, and runs whatever c's verdict was (cal_ok = 1): keeping a
+ * calibration is the user's choice. Returns 0, changing nothing, if c is not usable. */
+uint8_t Anc_LoadCal(Anc *a, const Anc_Cal *c);
 
 /* Limit the ANC to frequencies below hz: a 2nd-order Butterworth low-pass on the
  * reference (-3 dB at hz, -12 dB per octave above), so the anti-noise has no content

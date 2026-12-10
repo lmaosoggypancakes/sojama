@@ -1,6 +1,7 @@
-/* Host simulation test for Core/Src/anc.c (not part of the firmware build).
+/* Host simulation test for Core/Src/anc.c (not part of the firmware build). Same test as
+ * esp_anc/test/host/anc_test.c; anc.c and anc.h are identical in both repos.
  * Build and run from the project root:
- *   gcc -Wall -Wextra -O2 -ICore/Inc Tests/anc_test.c Core/Src/anc.c -lm -o /tmp/claude-1000/s/697874474310/scratchpad/anc_test && /tmp/claude-1000/s/697874474310/scratchpad/anc_test
+ *   gcc -Wall -Wextra -O2 -ICore/Inc Tests/anc_test.c Core/Src/anc.c -lm -o build/anc_test && build/anc_test
  *
  * Simulated room (delays in samples at 48 kHz):
  *   reference mic = gr * noise(n - dr) + gfb * anti(n - dfb)          (feedback from anti speaker)
@@ -81,6 +82,10 @@ static float test_lp_hz = 0.0f;   /* reference low-pass (Anc_SetLowpass), 0 = of
 static uint8_t test_enabled = 1;
 static uint32_t test_dil = ANC_W_STRIDE_MAX;   /* Anc_SetMaxStride */  /* 0 = ANC paused after calibration (OFF level) */
 #define TEST_MU_W 0.005f   /* the algorithm's tuned step size; the firmware's may differ */
+static const Anc_Cal *load_cal; /* start from this kept calibration instead of calibrating */
+static int path_shift_at = -1; /* sample from which the secondary path is 4 samples shorter */
+static int poison_at = -1;     /* sample at which a NaN is put into the reference low-pass state */
+static uint8_t out_bad;        /* an output that was NaN, infinite or beyond +/-1 */
 
 static void run(const Room *r, float seconds, uint8_t continuous)
 {
@@ -96,6 +101,13 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   anc.max_out = test_max_out;
   Anc_SetMaxStride(&anc, test_dil);
   Anc_SetLowpass(&anc, FS, test_lp_hz);
+  if (load_cal != NULL)
+  {
+    Anc_Cal none;
+    CHECK(!Anc_GetCal(&anc, &none));   /* nothing to keep before calibrating */
+    CHECK(Anc_LoadCal(&anc, load_cal));
+    CHECK(anc.phase != ANC_CALIBRATE && anc.cal_ok);
+  }
   max_anti = 0.0f;
   max_anti_quiet = 0.0f;
   int quiet_end = -1;
@@ -103,8 +115,11 @@ static void run(const Room *r, float seconds, uint8_t continuous)
   {
     uint8_t was_cal = (anc.phase == ANC_CALIBRATE);
     if (!was_cal) anc.enabled = test_enabled;
+    if (n == poison_at) anc.lp_z1 = NAN;
     float anti = Anc_Process(&anc, ref, err);
-    if (anc.phase != ANC_CALIBRATE && fabsf(anti) > max_anti) max_anti = fabsf(anti);
+    if (!(fabsf(anti) <= 1.0f)) out_bad = 1;
+    /* From the first sample after calibration (the last calibration sample is probe noise). */
+    if (!was_cal && fabsf(anti) > max_anti) max_anti = fabsf(anti);
     /* The noise source is silent during calibration, as the firmware does. */
     if (anc.phase != ANC_CALIBRATE && quiet_end < 0) quiet_end = n + (int)(quiet_s * FS);
     uint8_t quiet = (anc.phase == ANC_CALIBRATE) || n < quiet_end;
@@ -116,8 +131,9 @@ static void run(const Room *r, float seconds, uint8_t continuous)
     ref = r->gr * at(noise_h, n, r->dr) + r->gfb * at(anti_h, n, r->dfb) + hiss;
     float t = (float)n / FS;
     float hum = r->hum * (sinf(2.0f * (float)M_PI * 60.0f * t) + 0.5f * sinf(2.0f * (float)M_PI * 180.0f * t));
-    float path = r->weak_lf ? at(anti_h, n, r->ds) - 0.95f * at(anti_h, n, r->ds + 1)
-                            : at(anti_h, n, r->ds) - 0.4f * at(anti_h, n, r->ds + 6);
+    int ds = r->ds - ((path_shift_at >= 0 && n >= path_shift_at) ? 4 : 0);
+    float path = r->weak_lf ? at(anti_h, n, ds) - 0.95f * at(anti_h, n, ds + 1)
+                            : at(anti_h, n, ds) - 0.4f * at(anti_h, n, ds + 6);
     err = r->gp * at(noise_h, n, r->dp) + r->gs * path + hiss + hum;
   }
 }
@@ -177,12 +193,47 @@ int main(void)
          anc.level_off_db, anc.level_on_db, anc.reduction_db, max_anti);
   CHECK(anc.reduction_db > -1.0f);
   CHECK(max_anti < 0.5f);
-  /* Moderate hum: the speaker is still heard clearly enough to calibrate and cancel the tone. */
+  /* Moderate hum: calibration SNR ~1.5 dB, below the 15 dB minimum. The loop must stay
+   * silent (a model that marginal howled on the board) and change nothing. */
   Room some_hum = hum;
   some_hum.name = "500 Hz tone + moderate hum";
   some_hum.gp = 0.4f;
   some_hum.hum = 0.02f;
-  check(&some_hum, 3.0f);
+  run(&some_hum, CAL_S + 6.0f * 5.0f, 0);
+  printf("%-34s cal SNR %5.1f dB (%s), reduction %5.1f dB, max anti %.3f\n", some_hum.name,
+         anc.cal_snr_db, anc.cal_ok ? "trusted" : "kept off", anc.reduction_db, max_anti);
+  CHECK(!anc.cal_ok && anc.cal_fail == ANC_CAL_SNR_LOW);
+  CHECK(max_anti == 0.0f);
+  CHECK(fabsf(anc.reduction_db) < 1.0f);
+  /* Light hum: the speaker is heard clearly enough to calibrate and cancel the tone. */
+  some_hum.name = "500 Hz tone + light hum";
+  some_hum.hum = 0.002f;
+  check(&some_hum, 10.0f);
+
+  /* Speaker far from the error mic: the path (126 samples) runs past the end of the
+   * model's useful range. Kept off, whatever the SNR, rather than howl. */
+  Room far = tone;
+  far.name = "500 Hz tone, path past the model";
+  far.ds = 126;
+  run(&far, CAL_S + 6.0f, 0);
+  printf("%-34s cal SNR %5.1f dB, delay %u samples, %s\n", far.name, anc.cal_snr_db,
+         (unsigned)anc.path_delay, anc.cal_ok ? "trusted" : "kept off");
+  CHECK(!anc.cal_ok && anc.cal_fail == ANC_CAL_DELAY_LONG);
+  CHECK(max_anti == 0.0f);
+
+  /* Device pressed in during calibration: the path gets 4 samples shorter half-way through
+   * the probe noise. The model fits neither path (high residual) although the SNR is
+   * fine; kept off rather than amplify. */
+  Room pressed = tone;
+  pressed.name = "500 Hz tone, path moved in cal";
+  path_shift_at = (int)(2.0f * FS);
+  run(&pressed, CAL_S + 6.0f, 0);
+  path_shift_at = -1;
+  printf("%-34s cal SNR %5.1f dB, residual %5.1f dB, %s\n", pressed.name, anc.cal_snr_db,
+         anc.cal_residual_db, anc.cal_ok ? "trusted" : "kept off");
+  CHECK(anc.cal_snr_db > 15.0f);
+  CHECK(!anc.cal_ok && anc.cal_fail == ANC_CAL_RESIDUAL_HIGH);
+  CHECK(max_anti == 0.0f);
 
   /* Anti-noise leaking strongly into the reference mic through the electronics (supply /
    * ground), with the same DMA delay as the secondary path but no air delay. */
@@ -254,6 +305,49 @@ int main(void)
   CHECK(anc.cal_ok);
   CHECK(lp_off - anc.level_on_db > 20.0f);
 
+  /* Kept calibration: calibrate once, save it (Anc_GetCal), then start from it with no
+   * calibration at all (Anc_LoadCal): it must cancel as well as after calibrating. */
+  {
+    static Anc_Cal kept;
+    float on_cal = anc.level_on_db;
+    CHECK(Anc_GetCal(&anc, &kept));
+    load_cal = &kept;
+    run(&lowpath, 3.0f, 1);
+    printf("%-34s kept calibration, no calibration run: 2-3 s after start on %6.1f dBFS "
+           "(after calibrating %6.1f)\n", lowpath.name, anc.level_on_db, on_cal);
+    CHECK(lp_off - anc.level_on_db > 20.0f);
+    /* Kept from a run without the low-pass, reused with it (the background is kept as
+     * white-noise power, so it follows the new band). */
+    test_lp_hz = 0.0f;
+    load_cal = NULL;
+    run(&lowpath, CAL_S + 1.0f, 1);
+    CHECK(Anc_GetCal(&anc, &kept));
+    test_lp_hz = 400.0f;
+    load_cal = &kept;
+    run(&lowpath, 3.0f, 1);
+    printf("%-34s kept without lp, reused with lp 400: on %6.1f dBFS\n", lowpath.name,
+           anc.level_on_db);
+    CHECK(lp_off - anc.level_on_db > 20.0f);
+    /* Alternating mode and a different room too. */
+    test_lp_hz = 0.0f;
+    load_cal = NULL;
+    check(&tone, 20.0f);
+    float red_cal = anc.reduction_db;
+    CHECK(Anc_GetCal(&anc, &kept));
+    load_cal = &kept;
+    run(&tone, 6.0f * 5.0f, 0);
+    printf("%-34s kept calibration: reduction %5.1f dB (after calibrating %5.1f), cycles %u\n",
+           tone.name, anc.reduction_db, red_cal, (unsigned)anc.cycles);
+    CHECK(anc.cycles == 5);
+    CHECK(anc.reduction_db > red_cal - 3.0f);
+    /* Not a calibration: refused, the loop calibrates as usual. */
+    kept.s_hat[3] = NAN;
+    Anc_Init(&anc, FS, 0.1f);
+    CHECK(!Anc_LoadCal(&anc, &kept) && anc.phase == ANC_CALIBRATE);
+    load_cal = NULL;
+    test_lp_hz = 400.0f;
+  }
+
   /* Dilated W (lp 400 -> 128 taps 8 apart, 21 ms) vs the original 64 adjacent taps on
    * a snore-like sound, small speaker, reference NOT early enough for causal ANC: only
    * the quasi-periodic part can be cancelled, by prediction over the pitch period. */
@@ -276,6 +370,19 @@ int main(void)
   CHECK(anc.w_stride == 8U && anc.w_n == ANC_W_TAPS);
   CHECK(anc.resets == 0);
   CHECK(sn_dil > sn_dense + 3.0f);
+
+  /* A NaN in the loop (here: the reference low-pass state, which on its own would keep it
+   * forever) must not silence the loop for good: Anc_Process clears the loop's state,
+   * counts a fault, and W adapts again. lp 400, dilated W, continuous, as on the board. */
+  out_bad = 0;
+  poison_at = (int)((CAL_S + 3.0f) * FS);
+  run(&tone, CAL_S + 15.0f, 1);
+  poison_at = -1;
+  printf("%-34s NaN injected 3 s after cal: faults %u, any bad output %s, on %6.1f dBFS vs off %6.1f\n",
+         tone.name, (unsigned)anc.faults, out_bad ? "YES" : "no", anc.level_on_db, off);
+  CHECK(anc.faults == 1U);
+  CHECK(!out_bad);
+  CHECK(anc.level_on_db < off - 20.0f);
   test_lp_hz = 0.0f;
 
   printf("anc tests: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);

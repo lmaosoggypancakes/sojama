@@ -25,7 +25,7 @@ typedef struct
   uint32_t tx_errors;      /* uart_send() failed to start, or a TX error ended a transfer */
   uint32_t rx_lines;       /* complete lines received */
   uint32_t rx_overflows;   /* lines longer than UART_RX_LINE_MAX, discarded */
-  uint32_t rx_dropped;     /* lines discarded because the previous one was not handled yet */
+  uint32_t rx_dropped;     /* lines discarded because 8 were already waiting to be handled */
   uint32_t uart_errors;    /* framing, noise, overrun and other UART errors */
   uint32_t last_error;     /* last HAL UART error code */
 } UART_Stats;
@@ -37,6 +37,13 @@ extern volatile UART_Stats uart_stats;
  * uart_test_echo answers each received line with "echo: <line>". */
 extern volatile uint8_t uart_test_periodic;
 extern volatile uint8_t uart_test_echo;
+
+/* Called from uart_comm_poll() with each received line (no line terminator). */
+typedef void (*uart_line_handler_t)(const char *line);
+
+/* Handle received lines with handler instead of the echo (NULL = echo again).
+ * Same API as the esp_anc version. */
+void uart_set_line_handler(uart_line_handler_t handler);
 
 /* Set up USART1, its DMA channel and interrupts, and start receiving.
  * Returns false if the peripheral could not be initialized. */

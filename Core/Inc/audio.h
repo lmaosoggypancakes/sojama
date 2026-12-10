@@ -57,6 +57,12 @@ typedef struct
 /* Raw 32-bit SAI receive word -> signed 24-bit sample. */
 int32_t Audio_FromSai24(uint32_t word);
 
+/* The same, inlined, for the audio interrupt's per-sample loops. */
+static inline int32_t Audio_FromSai24Inline(uint32_t word)
+{
+  return (int32_t)(word << 8) >> 8;
+}
+
 /* Signed 24-bit sample -> 32-bit SAI transmit word. Out-of-range values are clipped. */
 uint32_t Audio_ToSai24(int32_t sample);
 
@@ -73,6 +79,11 @@ int32_t Audio_FromAdc14(Audio_AdcIn *in, uint32_t raw);
 
 void Audio_MeterAdd(Audio_Meter *m, int32_t sample);
 
+/* Add n samples at once, as if added one by one: sum = their sum, max_dev = the largest
+ * |sample - m->dc| among them (m->dc read before the call). AUDIO_METER_WINDOW must be a
+ * multiple of n, so a block never straddles two windows. */
+void Audio_MeterAddBlock(Audio_Meter *m, int64_t sum, uint32_t max_dev, uint32_t n);
+
 /* Next 24-bit output sample of the clip, raising its rate by c->ratio with linear
  * interpolation. Loops back to the start at the end. */
 int32_t Audio_ClipNext(Audio_Clip *c);
@@ -86,6 +97,10 @@ uint8_t Audio_RecAdd(Audio_Recorder *r, int32_t sample);
 /* Call once per frame with the raw pin state (1 = pressed).
  * Returns 1 on the frame a debounced press starts. */
 uint8_t Audio_ButtonPressed(Audio_Button *b, uint8_t pressed);
+
+/* The same, called once per block of `frames` frames (AUDIO_BUTTON_FRAMES should be a
+ * multiple of it): the pin is sampled once per block. */
+uint8_t Audio_ButtonPressedN(Audio_Button *b, uint8_t pressed, uint16_t frames);
 
 /* ---- Tone generator: sine at any frequency (phase accumulator + table) ---- */
 typedef struct

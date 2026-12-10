@@ -67,6 +67,25 @@ void Audio_MeterAdd(Audio_Meter *m, int32_t sample)
   }
 }
 
+void Audio_MeterAddBlock(Audio_Meter *m, int64_t sum, uint32_t max_dev, uint32_t n)
+{
+  m->sum += sum;
+  if (max_dev > m->max_dev)
+  {
+    m->max_dev = max_dev;
+  }
+  m->count += n;
+  if (m->count >= AUDIO_METER_WINDOW)
+  {
+    m->dc = (int32_t)(m->sum / (int64_t)m->count);
+    m->peak = m->max_dev;
+    m->peak_pct = (uint32_t)(((uint64_t)m->max_dev * 100U) / AUDIO_FULL_SCALE);
+    m->sum = 0;
+    m->max_dev = 0;
+    m->count = 0;
+  }
+}
+
 int32_t Audio_ClipNext(Audio_Clip *c)
 {
   uint32_t next_pos = (c->pos + 1U == c->len) ? 0U : c->pos + 1U;
@@ -108,6 +127,11 @@ uint8_t Audio_RecAdd(Audio_Recorder *r, int32_t sample)
 
 uint8_t Audio_ButtonPressed(Audio_Button *b, uint8_t pressed)
 {
+  return Audio_ButtonPressedN(b, pressed, 1U);
+}
+
+uint8_t Audio_ButtonPressedN(Audio_Button *b, uint8_t pressed, uint16_t frames)
+{
   if (pressed != b->raw)
   {
     b->raw = pressed;
@@ -116,7 +140,7 @@ uint8_t Audio_ButtonPressed(Audio_Button *b, uint8_t pressed)
   }
   if (b->count < AUDIO_BUTTON_FRAMES)
   {
-    b->count++;
+    b->count = (uint16_t)(b->count + frames);
     return 0;
   }
   if (b->stable != b->raw)

@@ -27,14 +27,20 @@ static DMA_HandleTypeDef hdma_usart1_tx;
 static uint8_t tx_buf[UART_TX_BUF_SIZE];
 static volatile uint8_t tx_busy;
 
-/* RX: the HAL fills rx_chunk; the callback assembles lines in rx_line and hands a
- * finished line over in ready_line. */
+/* RX: the HAL fills rx_chunk; the callback assembles lines in rx_line and queues each
+ * finished line in ready_lines, which the main loop empties. Several lines can arrive
+ * in one go (the PC tools send e.g. "7\ns1\n"), so one slot is not enough. Single
+ * producer (the callback) and single consumer (uart_comm_poll): each index is written
+ * by one side only. */
+#define RX_QUEUE_LINES 8U          /* power of two */
 static uint8_t rx_chunk[UART_RX_CHUNK];
 static char rx_line[UART_RX_LINE_MAX];
 static uint32_t rx_len;
 static uint8_t rx_discarding;     /* current line overflowed; skip to the next newline */
-static char ready_line[UART_RX_LINE_MAX];
-static volatile uint8_t line_ready;
+static char ready_lines[RX_QUEUE_LINES][UART_RX_LINE_MAX];
+static volatile uint32_t rx_q_head;   /* lines queued (callback) */
+static volatile uint32_t rx_q_tail;   /* lines taken (main loop) */
+static uart_line_handler_t line_handler;
 
 /* Main-loop state. */
 static uint8_t echo_buf[UART_TX_BUF_SIZE];
@@ -184,21 +190,45 @@ static size_t format_number_line(uint8_t *buf, const char *prefix, uint32_t valu
   return n;
 }
 
+void uart_set_line_handler(uart_line_handler_t handler)
+{
+  line_handler = handler;
+}
+
 void uart_comm_poll(void)
 {
-  /* A finished command line: queue the echo (the only command handling for now). */
-  if (line_ready)
+  /* Finished command lines, in order: each to the line handler, or else echoed (an echo
+   * waits for the previous one to be sent, so the line stays queued until then). */
+  while (rx_q_tail != rx_q_head)
   {
-    if (uart_test_echo && echo_len == 0U)
+    /* Copy first: the slot can be reused by the callback once rx_q_tail moves on. */
+    char line[UART_RX_LINE_MAX];
+    memcpy(line, ready_lines[rx_q_tail % RX_QUEUE_LINES], sizeof(line));
+    line[UART_RX_LINE_MAX - 1U] = '\0';
+    if (line_handler != NULL)
     {
-      size_t len = strlen(ready_line);
+      rx_q_tail++;
+      line_handler(line);
+    }
+    else if (!uart_test_echo)
+    {
+      rx_q_tail++;
+    }
+    else if (echo_len == 0U)
+    {
+      size_t len = strlen(line);
       memcpy(echo_buf, "echo: ", 6);
-      memcpy(&echo_buf[6], ready_line, len);
+      memcpy(&echo_buf[6], line, len);
       echo_buf[6 + len] = '\r';
       echo_buf[7 + len] = '\n';
       echo_len = len + 8U;
+      rx_q_tail++;
+      break;
     }
-    line_ready = 0;
+    else
+    {
+      break;
+    }
   }
 
   /* Echoes are kept until the TX buffer is free; they are retried on later polls. */
@@ -254,15 +284,17 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
       {
         rx_discarding = 0;
       }
-      else if (line_ready)
+      else if (rx_q_head - rx_q_tail >= RX_QUEUE_LINES)
       {
-        uart_stats.rx_dropped++;
+        uart_stats.rx_dropped++;      /* queue full: the main loop is not keeping up */
       }
       else
       {
-        memcpy(ready_line, rx_line, rx_len);
-        ready_line[rx_len] = '\0';
-        line_ready = 1;
+        char *slot = ready_lines[rx_q_head % RX_QUEUE_LINES];
+        memcpy(slot, rx_line, rx_len);
+        slot[rx_len] = '\0';
+        __DMB();                      /* line written before it is published */
+        rx_q_head++;
         uart_stats.rx_lines++;
       }
       rx_len = 0;
