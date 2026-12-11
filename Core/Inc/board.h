@@ -42,6 +42,16 @@
 #define MODE_BTN_PIN        GPIO_PIN_13
 /* Record and play buttons to GND (internal pull-ups), as on interim-demo. */
 #define BOARD_HAS_REC_PLAY_BTNS 1
+/* ANC ears (main.c dual_cfg): reference / error codec input (AIN number) and codec
+ * output (0 = L, 1 = R) of loop A and loop B, found with modes 5 and 7. Mode 4 starts on
+ * BOARD_ANC_SIDE (0 = A, 1 = B). */
+#define BOARD_ANC_A_REF     1U
+#define BOARD_ANC_A_ERR     0U
+#define BOARD_ANC_A_SPK     0U
+#define BOARD_ANC_B_REF     3U
+#define BOARD_ANC_B_ERR     2U
+#define BOARD_ANC_B_SPK     1U
+#define BOARD_ANC_SIDE      1U
 #define REC_BTN_PORT        GPIOC
 #define REC_BTN_PIN         GPIO_PIN_8
 #define PLAY_BTN_PORT       GPIOC
@@ -61,6 +71,17 @@
 #define POWER_BTN_PORT      GPIOA
 #define POWER_BTN_PIN       GPIO_PIN_0   /* input, unused so far */
 #define BOARD_HAS_REC_PLAY_BTNS 0
+/* ANC ears, as above. A: ref AIN3, err AIN2, speaker on codec R (mode 5: AIN2 rose on
+ * the high tone), so B is assumed on codec L with the other mics (not yet tested). To
+ * change a speaker without rebuilding: dual_cfg[i].spk in the debugger, then restart the
+ * mode. Mode 4 starts on A. */
+#define BOARD_ANC_A_REF     3U
+#define BOARD_ANC_A_ERR     2U
+#define BOARD_ANC_A_SPK     1U
+#define BOARD_ANC_B_REF     1U
+#define BOARD_ANC_B_ERR     0U
+#define BOARD_ANC_B_SPK     0U
+#define BOARD_ANC_SIDE      0U
 #endif
 
 /* LED name = RED, GREEN, YELLOW or BLUE. Direct register writes, not the HAL: they run

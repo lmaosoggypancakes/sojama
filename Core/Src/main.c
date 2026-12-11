@@ -148,10 +148,10 @@ static volatile uint8_t anc_setup_req;   /* interrupt -> main loop: entering mod
 /* Saved calibrations (cal_store.c), one slot per ear: 0 = A (right), 1 = B (left). On
  * entering mode 4 / 8 a loop with a saved calibration starts from it, without
  * calibrating; "cal" (or "cal A" / "cal B") calibrates afresh, "save" keeps the current
- * one. Mode 4 runs one ear's loop alone ("side A" / "side B", B by default), the same
+ * one. Mode 4 runs one ear's loop alone ("side A" / "side B"; it starts on BOARD_ANC_SIDE), the same
  * loop and slot as in mode 8, so each ear can be calibrated and saved on its own. */
-static volatile uint8_t anc_side_req = 1;  /* command "side": 0 = A, 1 = B */
-static uint8_t anc_side = 1;               /* mode 4's ear, set with the loop (set-up) */
+static volatile uint8_t anc_side_req = BOARD_ANC_SIDE;  /* command "side": 0 = A, 1 = B */
+static uint8_t anc_side = BOARD_ANC_SIDE;  /* mode 4's ear, set with the loop (set-up) */
 static volatile uint8_t anc_force_cal;    /* main loop: next mode 4 set-up calibrates */
 static uint8_t anc_from_saved;            /* mode 4's loop started from the saved one */
 /* Mode 4 calibration diagnostics: largest |error mic sample| (raw, DC included: clipping
@@ -159,11 +159,13 @@ static uint8_t anc_from_saved;            /* mode 4's loop started from the save
 static volatile uint32_t anc_cal_err_peak;
 
 /* Dual ANC (audio_mode 8): two copies of the ANC demo, one per side, using all four mics
- * (wiring checked with mode 5: AIN0 = R err, AIN1 = R ref, AIN2 = L err, AIN3 = L ref;
- * the codec's outputs are crossed, its L output drives the right speaker):
+ * (pins per board in board.h, BOARD_ANC_*; the Nucleo's, checked with mode 5: AIN0 = R err,
+ * AIN1 = R ref, AIN2 = L err, AIN3 = L ref; its codec outputs are crossed, L drives the
+ * right speaker):
  *   ANC A (right): reference AIN1, error AIN0, anti-noise on codec output L (0)
  *   ANC B (left):  reference AIN3, error AIN2, anti-noise on codec output R (1)
- * B is mode 4's loop. Both pairings differ from esp_anc's table (different board).
+ * On the PCB, A is reference AIN3, error AIN2, codec R.
+ * Both pairings differ from esp_anc's table (different board).
  * As on the ESP, calibration runs one loop at a time so each learns its own speaker ->
  * error mic path without the other speaker in it: A calibrates (B silent), then B
  * (A running but held silent), then both run continuously. Keep the room quiet for the
@@ -176,9 +178,11 @@ typedef struct
   uint8_t spk;          /* codec output: 0 = L, 1 = R */
   const char *side;
 } Dual_Cfg;
-static const Dual_Cfg dual_cfg[2] = {
-  { 'A', 1U, 0U, 0U, "right" },
-  { 'B', 3U, 2U, 1U, "left" },
+/* Per board (board.h). Not const: the pins can be changed from the debugger, used from
+ * the next mode 4 / 8 start (or "cal"). */
+Dual_Cfg dual_cfg[2] = {
+  { 'A', BOARD_ANC_A_REF, BOARD_ANC_A_ERR, BOARD_ANC_A_SPK, "right" },
+  { 'B', BOARD_ANC_B_REF, BOARD_ANC_B_ERR, BOARD_ANC_B_SPK, "left" },
 };
 static Anc anc_dual[2];
 /* dual_stage: the loop calibrating now (0 = A, 1 = B), or DUAL_RUN when none is. Loops
@@ -300,7 +304,91 @@ volatile Audio_Meter mic_meter[4];
  * period, 0..8388608 as in the MIC line; Tests/mic4_plot.py). Also sent in mode 5
  * (speaker identification: which mics hear which speaker). */
 static uint32_t mic4_peak[4];
-static uint32_t mic4_report[4];
+/* The last 50 ms peak of AIN0..3 (raw, 0..8388608) in modes 5 / 7 / 8 with stream_mode 1:
+ * global so a variable plotter (STM32CubeMonitor) can graph it over SWD. */
+volatile uint32_t mic4_report[4];
+
+/* ---- Debugger panel: everything the serial console gives, for Live Watch over SWD
+ * (the PCB has no console). Add `dbg` to Live Watch and expand it.
+ *
+ * Commands: Tests/swd_console.py (type them as on the serial console), or write a
+ * number into dbg.cmd. The main loop runs it as the serial command
+ * below and sets dbg.cmd back to 0 (dbg.cmd_done counts them); the result shows in
+ * dbg.text[0] (newest line first; the same lines the console prints).
+ *     1 cal        (mode 4: its ear; mode 8: both)     11 cal A     12 cal B
+ *     2 save       (mode 4: its ear; mode 8: both)     21 save A    22 save B
+ *     3 side A     4 side B     (mode 4's ear)
+ *     5 a          (pause / resume ANC, like the mode button)  41 a A   42 a B
+ *     6 saved      (lists the kept calibrations in dbg.log)
+ *    31 forget A  32 forget B  33 forget (both)
+ *   100..108       mode 0..8 (writing audio_mode directly works too)
+ *   500+N          probe N    (calibration hiss, % of full scale, both ears, 1..40)
+ *   600+N / 700+N  probe A N / probe B N
+ * anc_lp_hz and anc_dil can be written directly, as before ("lp" / "dil").
+ *
+ * Read-outs (any mode unless noted):
+ *   mic_pct[n]     codec input AINn: largest |sample - dc| over the last second, % of
+ *                  full scale (the mic test: mode 7 keeps the speakers silent)
+ *   mic_clip[n]    blocks in which AINn came within 2 % of full scale (clipping: turn
+ *                  that mic's gain down); write 0 to restart the count
+ *   spk_L_pct[n] / spk_R_pct[n]   mode 5: AINn's peak while the codec L (440 Hz) /
+ *                  codec R (880 Hz) tone played (its last 0.9 s); spk_L_loudest /
+ *                  spk_R_loudest = the input that heard it most (its ear's error mic)
+ *   loop[0..1]     ANC A (right) / B (left): idle, calibrating, on, paused, kept off
+ *   snr_db, residual_db, delay, verdict: each loop's calibration (or the kept one)
+ *   cal_err_peak_pct  mode 4: error mic peak during its calibration, % (keep < ~50)
+ *   saved_seq[i]   save number of slot i in flash (0 = none saved), builtin[i] = 1 when
+ *                  a built-in one is compiled in (cal_builtin_<board>.c)
+ *   load_pct / load_max_pct  audio interrupt time, % of a block (modes 4 and 8) */
+typedef enum
+{
+  DBG_LOOP_IDLE,         /* not running in this mode */
+  DBG_LOOP_CALIBRATING,
+  DBG_LOOP_ON,
+  DBG_LOOP_PAUSED,       /* mode button / "a" */
+  DBG_LOOP_KEPT_OFF      /* calibration judged it untrustworthy: see verdict */
+} Dbg_Loop;
+#define DBG_LOG_LINES 6U
+#define DBG_LOG_CHARS 160U
+typedef struct
+{
+  uint32_t cmd;
+  uint32_t cmd_done;
+  /* A serial command as text ("cal", "side A", "lp 300", ...), written over SWD by
+   * Tests/swd_console.py (first character last); run and cleared like cmd. */
+  char     line[32];
+  uint32_t log_seq;      /* log lines so far (the console prints the new ones) */
+  /* The log lines as text: text[0] = newest (Live Watch shows a char pointer as a string
+   * but a char array as single bytes). log[] holds the characters. */
+  const char *text[DBG_LOG_LINES];
+  char     log[DBG_LOG_LINES][DBG_LOG_CHARS];
+  uint8_t  mode;
+  char     side;
+  float    mic_pct[4];
+  uint32_t mic_clip[4];
+  float    spk_L_pct[4];
+  float    spk_R_pct[4];
+  uint8_t  spk_L_loudest, spk_R_loudest;
+  Dbg_Loop loop[2];
+  float    snr_db[2];
+  float    residual_db[2];
+  uint32_t delay[2];
+  Anc_CalResult verdict[2];
+  uint32_t cal_err_peak_pct;
+  uint32_t saved_seq[2];
+  uint8_t  builtin[2];
+  uint32_t load_pct;
+  uint32_t load_max_pct;
+} Dbg_Panel;
+volatile Dbg_Panel dbg;
+/* Audio interrupt -> main loop for the read-outs (raw 0..8388608). */
+#define DBG_MIC_BLOCKS  (48000U / AUDIO_BLOCK_FRAMES)       /* 1 s */
+#define DBG_CLIP_LEVEL  8220836U                            /* 98 % of full scale */
+#define SPK_SETTLE_FRAMES 4800U                             /* 0.1 s ignored per tone */
+static uint32_t dbg_mic_acc[4], dbg_mic_blocks;
+static volatile uint32_t dbg_mic_raw[4];
+static uint32_t dbg_spk_acc[4];
+static volatile uint32_t dbg_spk_raw[2][4];
 volatile uint32_t audio_frames;
 /* Audio runs on SAI1 DMA: each DMA half-buffer is AUDIO_BLOCK_FRAMES frames (167 us),
  * processed in the DMA interrupt by Audio_ProcessBlock(). Diagnostics:
@@ -974,6 +1062,10 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
   /* Peaks for the MIC / MIC4 / LVL streams, only tracked while a stream can send them. */
   const uint8_t track_mic4 = (smode == 1U) && (mode_blk == 5U || mode_blk == 7U || mode_blk == 8U);
   const uint8_t track_peaks = (smode == 1U || smode == 3U);
+  /* Mode 5: this block is inside a tone, past its start (blocks never straddle a tone
+   * change: SPK_ID_FRAMES is a whole number of blocks). */
+  const uint8_t spk_settled = (mode_blk == 5U) && (anc_last_mode == 5U)
+                              && (spk_frames % SPK_ID_FRAMES) >= SPK_SETTLE_FRAMES;
   uint32_t prof_in = 0, prof_mode = 0, prof_out = 0, prof_anc = 0;
 
   /* ---- Inputs, once per block: the per-frame work below only reads ain_blk. ---- */
@@ -1003,6 +1095,29 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
     if (track_mic4 && max_dev > mic4_peak[ch])
     {
       mic4_peak[ch] = max_dev;
+    }
+    /* Debugger read-outs (dbg): 1 s peak hold, clipping (|dc| + max_dev bounds the
+     * largest |sample|), and mode 5's per-tone peaks. */
+    if (max_dev > dbg_mic_acc[ch])
+    {
+      dbg_mic_acc[ch] = max_dev;
+    }
+    if (max_dev + (uint32_t)((dc < 0) ? -dc : dc) >= DBG_CLIP_LEVEL)
+    {
+      dbg.mic_clip[ch]++;
+    }
+    if (spk_settled && max_dev > dbg_spk_acc[ch])
+    {
+      dbg_spk_acc[ch] = max_dev;
+    }
+  }
+  if (++dbg_mic_blocks >= DBG_MIC_BLOCKS)
+  {
+    dbg_mic_blocks = 0;
+    for (uint32_t ch = 0; ch < AUDIO_RX_SLOTS; ch++)
+    {
+      dbg_mic_raw[ch] = dbg_mic_acc[ch];
+      dbg_mic_acc[ch] = 0;
     }
   }
   for (uint32_t ch = 0; ch < 2; ch++)
@@ -1331,6 +1446,7 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         Audio_ToneSet(&spk_tone[0], 440.0f, 48000.0f, 0.25f);
         Audio_ToneSet(&spk_tone[1], 880.0f, 48000.0f, 0.25f);
         spk_frames = 0;
+        memset(dbg_spk_acc, 0, sizeof(dbg_spk_acc));
       }
       uint32_t which = (spk_frames < SPK_ID_FRAMES) ? 0U : 1U;
       if (spk_frames == 0U || spk_frames == SPK_ID_FRAMES)
@@ -1340,7 +1456,16 @@ static void Audio_ProcessBlock(const uint32_t *rx, uint32_t *tx)
         spk_report = (uint8_t)(which + 1U);
       }
       out[which] = Audio_ToneNext(&spk_tone[which]);
-      if (++spk_frames == 2U * SPK_ID_FRAMES)
+      if (++spk_frames == SPK_ID_FRAMES || spk_frames == 2U * SPK_ID_FRAMES)
+      {
+        /* This tone is over: what each input heard of it (dbg.spk_L_pct / spk_R_pct). */
+        for (uint32_t ch = 0; ch < AUDIO_RX_SLOTS; ch++)
+        {
+          dbg_spk_raw[which][ch] = dbg_spk_acc[ch];
+          dbg_spk_acc[ch] = 0;
+        }
+      }
+      if (spk_frames == 2U * SPK_ID_FRAMES)
       {
         spk_frames = 0;
       }
@@ -1616,6 +1741,20 @@ static void app_log(char level, const char *tag, const char *fmt, ...)
     m = (int)room - 1;                          /* truncated */
   }
   n += m;
+  /* Also into dbg.log (newest first), except the once-a-second LOAD lines and the
+   * export lines, which would push everything else out (they have their own fields). */
+  if (strncmp(fmt, "LOAD,", 5) != 0 && strncmp(fmt, "CALX,", 5) != 0)
+  {
+    char (*dl)[DBG_LOG_CHARS] = (char (*)[DBG_LOG_CHARS])dbg.log;
+    for (uint32_t i = DBG_LOG_LINES - 1U; i > 0U; i--)
+    {
+      memcpy(dl[i], dl[i - 1U], DBG_LOG_CHARS);
+    }
+    size_t k = ((size_t)n < DBG_LOG_CHARS - 1U) ? (size_t)n : DBG_LOG_CHARS - 1U;
+    memcpy(dl[0], msg, k);
+    dl[0][k] = '\0';
+    dbg.log_seq++;
+  }
   msg[n++] = '\r';
   msg[n++] = '\n';
   if (log_len + (size_t)n <= sizeof(log_buf))
@@ -2107,6 +2246,137 @@ static void handle_command(const char *line)
             (int)len, line);
   }
 }
+/* dbg.cmd: run command number code (see Dbg_Panel) as its serial command. */
+static void dbg_run(uint32_t code)
+{
+  static const struct { uint16_t code; const char *line; } tab[] = {
+    { 1, "cal" },      { 11, "cal A" },    { 12, "cal B" },
+    { 2, "save" },     { 21, "save A" },   { 22, "save B" },
+    { 3, "side A" },   { 4, "side B" },
+    { 5, "a" },        { 41, "a A" },      { 42, "a B" },
+    { 6, "saved" },
+    { 31, "forget A" }, { 32, "forget B" }, { 33, "forget" },
+  };
+  char line[16];
+  const char *s = NULL;
+  for (uint32_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+  {
+    if (tab[i].code == code)
+    {
+      s = tab[i].line;
+    }
+  }
+  if (code >= 100U && code <= 108U)
+  {
+    line[0] = (char)('0' + (code - 100U));
+    line[1] = '\0';
+    s = line;
+  }
+  else if (code >= 500U && code < 800U && code % 100U != 0U)
+  {
+    const char *who = (code < 600U) ? "" : (code < 700U) ? "A " : "B ";
+    snprintf(line, sizeof(line), "probe %s%lu", who, (unsigned long)(code % 100U));
+    s = line;
+  }
+  if (s == NULL)
+  {
+    app_log('W', "main", "dbg.cmd %lu: no such command (see Dbg_Panel in main.c)",
+            (unsigned long)code);
+    return;
+  }
+  app_log('I', "main", "dbg.cmd %lu: \"%s\"", (unsigned long)code, s);
+  handle_command(s);
+}
+
+/* The rest of dbg, refreshed by the main loop every 100 ms. */
+static Dbg_Loop dbg_loop_state(const Anc *a, uint8_t ready)
+{
+  if (!ready || a->phase == ANC_CALIBRATE)
+  {
+    return DBG_LOOP_CALIBRATING;
+  }
+  return !a->cal_ok ? DBG_LOOP_KEPT_OFF : a->enabled ? DBG_LOOP_ON : DBG_LOOP_PAUSED;
+}
+
+static void dbg_refresh(void)
+{
+  static uint32_t last_ms, last_saved_ms = UINT32_MAX;
+  uint32_t now = HAL_GetTick();
+  if (now - last_ms < 100U)
+  {
+    return;
+  }
+  last_ms = now;
+  for (uint32_t i = 0; i < DBG_LOG_LINES; i++)
+  {
+    dbg.text[i] = (const char *)dbg.log[i];
+  }
+  const float to_pct = 100.0f / 8388608.0f;
+  dbg.mode = audio_mode;
+  dbg.side = dual_cfg[anc_side].name;
+  for (uint32_t ch = 0; ch < 4U; ch++)
+  {
+    dbg.mic_pct[ch] = (float)dbg_mic_raw[ch] * to_pct;
+    dbg.spk_L_pct[ch] = (float)dbg_spk_raw[0][ch] * to_pct;
+    dbg.spk_R_pct[ch] = (float)dbg_spk_raw[1][ch] * to_pct;
+  }
+  uint8_t loud[2] = { 0, 0 };
+  for (uint32_t ch = 1; ch < 4U; ch++)
+  {
+    for (uint32_t s = 0; s < 2U; s++)
+    {
+      if (dbg_spk_raw[s][ch] > dbg_spk_raw[s][loud[s]])
+      {
+        loud[s] = (uint8_t)ch;
+      }
+    }
+  }
+  dbg.spk_L_loudest = loud[0];
+  dbg.spk_R_loudest = loud[1];
+
+  /* The loops: mode 8 both, mode 4 its ear. */
+  const uint8_t mode = audio_mode;
+  for (uint32_t i = 0; i < 2U; i++)
+  {
+    const Anc *a = NULL;
+    Dbg_Loop st = DBG_LOOP_IDLE;
+    if (mode == 8U)
+    {
+      a = &anc_dual[i];
+      st = (dual_pending & (1U << i)) ? DBG_LOOP_CALIBRATING : dbg_loop_state(a, dual_ready);
+      if (st == DBG_LOOP_ON && !(dual_enabled && dual_loop_on[i]))
+      {
+        st = DBG_LOOP_PAUSED;
+      }
+    }
+    else if (mode == 4U && i == anc_side)
+    {
+      a = &anc;
+      st = dbg_loop_state(a, anc_ready);
+    }
+    dbg.loop[i] = st;
+    if (a != NULL && st != DBG_LOOP_CALIBRATING)
+    {
+      dbg.snr_db[i] = a->cal_snr_db;
+      dbg.residual_db[i] = a->cal_residual_db;
+      dbg.delay[i] = a->path_delay;
+      dbg.verdict[i] = (Anc_CalResult)a->cal_fail;
+    }
+  }
+  dbg.cal_err_peak_pct = (uint32_t)(((uint64_t)anc_cal_err_peak * 100U) / 8388608U);
+
+  /* What is kept in flash: twice a second (each check reads and CRCs the slot). */
+  if (last_saved_ms == UINT32_MAX || now - last_saved_ms >= 500U)
+  {
+    last_saved_ms = now;
+    for (uint32_t i = 0; i < CAL_STORE_SLOTS; i++)
+    {
+      uint32_t seq = 0;
+      dbg.saved_seq[i] = (CalStore_Get(i, &seq) != NULL) ? seq : 0U;
+      dbg.builtin[i] = (CalStore_Builtin(i) != NULL);
+    }
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -2286,6 +2556,30 @@ int main(void)
     /* Audio runs in the SAI DMA interrupt; this loop does the slow work, and nothing
      * here can make the audio late. */
     uart_comm_poll();
+
+    /* Debugger panel (dbg): a command written from Live Watch, then the read-outs. */
+    {
+      uint32_t code = dbg.cmd;
+      if (code != 0U)
+      {
+        dbg_run(code);
+        dbg.cmd = 0;
+        dbg.cmd_done++;
+      }
+      if (dbg.line[0] != '\0')
+      {
+        char l[sizeof(dbg.line)];
+        for (uint32_t i = 0; i < sizeof(l); i++)
+        {
+          l[i] = dbg.line[i];
+        }
+        l[sizeof(l) - 1U] = '\0';
+        dbg.line[0] = '\0';
+        dbg.cmd_done++;
+        handle_command(l);
+      }
+      dbg_refresh();
+    }
 
     /* ANC set-up, out of the audio interrupt (see anc_ready). */
     {
@@ -2497,6 +2791,9 @@ int main(void)
       uint32_t fetches = hits + misses;
       if (ln != 0U)
       {
+        const uint32_t budget = AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES;
+        dbg.load_pct = (lsum / ln * 100U + budget / 2U) / budget;
+        dbg.load_max_pct = (lmax * 100U + budget / 2U) / budget;
         app_log('I', "main", "LOAD,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)(lsum / ln),
                 (unsigned long)lmax, (unsigned long)(AUDIO_BLOCK_FRAMES * AUDIO_FRAME_CYCLES),
                 (unsigned long)(fetches ? (uint32_t)(((uint64_t)misses * 1000U) / fetches) : 0U),
